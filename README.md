@@ -4,6 +4,8 @@ A working demo that finds methane leaks in sensor data, estimates what they cost
 
 **[Watch the demo video (2:50)](https://drive.google.com/file/d/1AL_6-XeVETNltEx1h-mNz2lqAjHnKQUg/view?usp=sharing)**
 
+**You can view our project presentation [here]((https://drive.google.com/file/d/1NZEx7Wacplpjz8qMGax4O2y1SrDGSOJM/view?usp=sharing)).**
+
 ## Try it
 
 You need [Docker](https://docs.docker.com/get-started/get-docker/). No keys, accounts or downloads of data are required.
