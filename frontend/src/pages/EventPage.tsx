@@ -101,7 +101,7 @@ function Detail({ id }: { id: string }) {
                 <Stat label="Before" value={`${num(c.rate_before, 2)} kg/h`} />
                 <Stat label="After" value={c.rate_after === null ? 'No readings yet' : <span className={c.can_verify ? 'text-good' : ''}>{num(c.rate_after, 2)} kg/h</span>} />
               </div>
-              {c.saved_m3_observed !== null && <p className="mt-5">Gas saved over the next {c.forecast_days} days: about <b className="font-semibold">{num(c.saved_m3_forecast!)} m³</b>, worth <b className="font-semibold">{money(c.savings_forecast)}</b>. This assumes the leak would have continued at the same rate.</p>}
+              {!!c.saved_m3_forecast && !e.repeat_event_ids.length && <p className="mt-5">Gas saved over the next {c.forecast_days} days: about <b className="font-semibold">{num(c.saved_m3_forecast!)} m³</b>, worth <b className="font-semibold">{money(c.savings_forecast)}</b>. This assumes the leak would have continued at the same rate.</p>}
             </div>
             <ul className="space-y-3">
               {c.checks.map(x => <li key={x.key} className="flex gap-3"><span aria-hidden="true" className={`mt-0.5 grid size-6 shrink-0 place-items-center rounded-full text-sm font-bold text-white ${x.passed ? 'bg-good' : 'bg-[#5b6f76]'}`}>{x.passed ? '✓' : '–'}</span><span><span className="font-medium">{x.label}</span><span className="sr-only">{x.passed ? ' (met)' : ' (not met yet)'}</span><span className="block text-muted">{x.detail}</span></span></li>)}

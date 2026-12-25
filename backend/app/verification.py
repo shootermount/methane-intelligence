@@ -38,7 +38,7 @@ def evaluate(
             "reduction",
             f"Leak rate down by {MIN_REDUCTION:.0%} or more",
             enough and reduction is not None and reduction >= MIN_REDUCTION,
-            "no data" if reduction is None else f"down {reduction:.0%}",
+            "no data" if reduction is None else f"{'down' if reduction >= 0 else 'up'} {abs(reduction):.0%}",
         ),
     ]
     return all(c.passed for c in checks), checks
