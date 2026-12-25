@@ -2,6 +2,19 @@
 
 A working demo that finds methane leaks in sensor data, estimates what they cost, ranks repairs, and checks that each repair actually worked.
 
+**[Watch the demo video (2:50)](https://drive.google.com/file/d/1AL_6-XeVETNltEx1h-mNz2lqAjHnKQUg/view?usp=sharing)**
+
+## Try it
+
+You need [Docker](https://docs.docker.com/get-started/get-docker/). No keys, accounts or downloads of data are required.
+
+```bash
+docker build -t methane-intelligence "https://github.com/shootermount/methane-intelligence.git#main"
+docker run --rm -p 8000:8000 methane-intelligence
+```
+
+Open http://localhost:8000 and click **Open the demo**. For a guided tour, follow the [three-minute script](docs/DEMO.md). To run without Docker, see [Run it](#run-it).
+
 ![Overview: active leak, site drawing and repair list](docs/images/overview.png)
 
 > **The sensor readings are real.** They were recorded in May 2022 at METEC, a test site in Colorado where gas is released on purpose and measured, so the right answers are known. Repairs, costs and money amounts are demo assumptions. The project has no customers or deployments yet.
