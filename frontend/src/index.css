@@ -1,0 +1,72 @@
+@import 'tailwindcss';
+
+/* Cool colours mean normal. Warm ones (gas and priorities) are only for methane and its effects. */
+@theme {
+  --font-sans: 'Onest', system-ui, sans-serif;
+  --font-display: 'Sofia Sans Extra Condensed', 'Arial Narrow', sans-serif;
+  --color-bg: #0b1c22;
+  --color-panel: #122930;
+  --color-raised: #1b3841;
+  --color-line: #28474f;
+  --color-ink: #f0f6f5;
+  --color-muted: #a3bcc1;
+  --color-accent: #7fd3de;
+  --color-gas: #e8702a;
+  --color-good: #4fcf8e;
+  --color-warning: #f5c84b;
+  --color-serious: #ff9a4d;
+  --color-critical: #ff5a4e;
+}
+
+@layer base {
+  html { color-scheme: dark; }
+  body { @apply bg-bg text-ink font-sans text-[15px] leading-normal antialiased; }
+  h1 { @apply font-display text-4xl leading-none font-bold text-balance sm:text-5xl; }
+  h2 { @apply font-display text-2xl leading-tight font-semibold; }
+  button, select, input, textarea, a { @apply outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent; }
+  button:not(:disabled), select { cursor: pointer; }
+}
+
+@layer components {
+  .panel { @apply rounded-2xl bg-panel p-5 sm:p-6; }
+  .figure { @apply font-display leading-none font-bold; }
+  .btn { @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-full px-5 py-2 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45; }
+  .btn-primary { @apply bg-ink text-bg enabled:hover:bg-accent; }
+  a.btn-primary { @apply hover:bg-accent; }
+  .btn-plain { @apply bg-raised text-ink enabled:hover:bg-line; }
+  a.btn-plain { @apply hover:bg-line; }
+  .field { @apply min-h-11 w-full rounded-lg border border-line bg-bg px-3 py-2 text-sm text-ink; }
+  .label { @apply mb-1.5 block text-sm text-muted; }
+  .link { @apply text-accent underline-offset-4 hover:underline; }
+  .tbl { @apply w-full text-left text-sm; }
+  .tbl th { @apply px-3 pb-2 font-medium whitespace-nowrap text-muted; }
+  .tbl td { @apply border-t border-line/70 px-3 py-3 align-top; }
+  .tbl :is(th, td):first-child { @apply pl-5 sm:pl-6; }
+  .tbl :is(th, td):last-child { @apply pr-5 sm:pr-6; }
+  .num { @apply text-right whitespace-nowrap tabular-nums; }
+}
+
+/* Methane plume in the site view */
+.puff { animation: puff 7s linear infinite; transform-box: fill-box; transform-origin: center; }
+@keyframes puff {
+  0% { transform: translate(0, 0) scale(0.2); opacity: 0; }
+  15% { opacity: 0.85; }
+  100% { transform: translate(var(--dx), var(--dy)) scale(1.7); opacity: 0; }
+}
+.unit .body { transition: fill 0.2s; }
+.unit:hover .body, .unit:focus-visible .body { fill: #44707b; }
+.unit:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 4px; }
+
+.leaflet-container { background: #1f4a56; font: inherit; }
+.leaflet-tile-pane { filter: grayscale(1) invert(1); opacity: 0.5; }
+.leaflet-container .leaflet-control-attribution { background: #0b1c22cc; color: #a3bcc1; font-size: 11px; }
+.leaflet-container .leaflet-control-attribution a { color: #7fd3de; }
+.leaflet-container .leaflet-bar a, .leaflet-container .leaflet-bar a.leaflet-disabled { background: #1b3841; color: #f0f6f5; border-color: #28474f; }
+.leaflet-container .leaflet-bar a:hover { background: #28474f; color: #f0f6f5; }
+.leaflet-tooltip.map-label { background: #0b1c22e6; border: 0; border-radius: 999px; padding: 3px 11px; color: #f0f6f5; font-size: 13px; box-shadow: none; }
+.leaflet-tooltip.map-label::before { display: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; }
+  .puff { animation-play-state: paused; }
+}
