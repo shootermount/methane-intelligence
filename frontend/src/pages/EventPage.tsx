@@ -1,14 +1,10 @@
-import { useState, type FormEvent } from 'react'
+import { useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { date, dt, money, num, pct, send, SOURCES, type EventDetail } from '../api'
+import { date, days, dt, money, num, pct, send, SOURCES, type EventDetail } from '../api'
 import { PpmChart } from '../charts'
 import { Field, Loading, Page, Panel, PriorityTag, RangeBar, Stat, StatusTag, useApp, useData } from '../ui'
 
 const STEPS = ['Detected', 'Under Review', 'Confirmed', 'Repair Scheduled', 'In Progress', 'Repaired', 'Verified']
-const ACTIONS: Record<string, string> = {
-  'Under Review': 'Start review', Confirmed: 'Confirm leak', 'Repair Scheduled': 'Schedule repair',
-  'In Progress': 'Start repair', Repaired: 'Complete repair', Verified: 'Verify result', 'False Positive': 'False positive',
-}
 
 export default function EventPage() {
   const { id } = useParams()
@@ -16,9 +12,9 @@ export default function EventPage() {
 }
 
 function Detail({ id }: { id: string }) {
-  const { meta, role, refresh, notify } = useApp()
+  const { meta, role, refresh, notify, ask, playNext, playing, switchRole } = useApp()
   const { data: e, error, reload } = useData<EventDetail>(`/api/events/${id}`)
-  const series = useData<{ t: string; ppm: number; anomaly: boolean }[]>(`/api/events/${id}/series`)
+  const series = useData<{ t: string; ppm: number; anomaly: boolean; other: boolean }[]>(`/api/events/${id}/series`)
   const [busy, setBusy] = useState(false)
   const [comment, setComment] = useState('')
   const [editing, setEditing] = useState(false)
@@ -34,172 +30,184 @@ function Detail({ id }: { id: string }) {
     } catch (x) { notify((x as Error).message, true); return false } finally { setBusy(false) }
   }
   const setStatus = async (s: string) => {
-    if (s === 'Repaired' && !confirm('Complete the repair? The completion date will be set to the current demo time.')) return
-    if (await act('POST', `/api/events/${id}/status`, { status: s, comment }, `New status: ${meta.statuses[s]}`)) setComment('')
+    if (s === 'Repaired' && !await ask({ title: 'Is the repair finished?', text: `The completion time will be ${dt(meta.model_now)} UTC. After that, new readings will show whether it worked.`, action: 'Yes, finished' })) return
+    await act('POST', `/api/events/${id}/status`, { status: s }, `Status changed: ${meta.statuses[s]}`)
+  }
+  const saveTask = async (body: unknown) => {
+    const ok = await act(e.task ? 'PUT' : 'POST', e.task ? `/api/tasks/${e.task.id}` : `/api/events/${id}/task`, body, e.task ? 'Task updated' : 'Repair task created')
+    if (ok) setEditing(false)
   }
   const addComment = async (f: FormEvent) => {
     f.preventDefault()
+    if (!comment.trim()) return
     if (await act('POST', `/api/events/${id}/comments`, { text: comment }, 'Comment added')) setComment('')
   }
   const engineer = role === 'engineer'
-  const canTask = !e.task && ['Detected', 'Under Review', 'Confirmed'].includes(e.status)
   const canEdit = e.task && !['Repaired', 'Verified', 'False Positive'].includes(e.status)
   const step = STEPS.indexOf(e.status)
-  const c = e.comparison, k = e.calc
+  const c = e.comparison, k = e.calc, unit = e.equipment.toLowerCase()
+  const go = (s: string, label: string, plain?: boolean) => <button key={s} disabled={busy} onClick={() => setStatus(s)} className={`btn ${plain ? 'btn-plain' : 'btn-primary'}`}>{label}</button>
+  const falseAlarm = go('False Positive', 'False alarm', true)
+
+  const next: Record<string, [string, string, ReactNode]> = {
+    Detected: ['Look into this alert', `Sensors picked up methane near the ${unit}. Nobody has checked it yet.`, <>{go('Under Review', 'Start review')}{falseAlarm}</>],
+    'Under Review': ['Is there a leak?', `Check the ${unit} on site with a gas detector, then record what you found.`, <>{go('Confirmed', 'Yes, leak confirmed')}{falseAlarm}</>],
+    Confirmed: ['Plan the repair', 'Say what needs to be done, who will do it and by when.', e.task ? go('Repair Scheduled', 'Schedule repair') : <><TaskForm e={e} busy={busy} save={saveTask} />{falseAlarm}</>],
+    'Repair Scheduled': ['Start the repair', e.task ? `${e.task.assigned_to} should finish by ${date(e.task.planned_date)}.` : '', go('In Progress', 'Start repair')],
+    'In Progress': ['Finish the repair', 'When the work is done, mark it as finished. The sensors will then check the result.', go('Repaired', 'Repair finished')],
+    Repaired: c.can_verify ? ['The repair worked', `New readings show the leak rate is down by ${pct(Math.min(1, c.reduction ?? 0))}. Confirm it to close the event.`, go('Verified', 'Confirm and close')]
+      : e.repeat_event_ids.length ? ['The leak came back', 'Gas was detected at this unit again after the repair, so this event cannot be closed as verified.', <Link className="btn btn-primary" to={`/events/${e.repeat_event_ids[0]}`}>Go to the new alert</Link>]
+        : meta.hours_left > 0 ? ['Wait for new readings', 'The site needs at least 24 hours of readings after the repair. Move the recording forward to get them.', <button className="btn btn-primary" disabled={playing} onClick={playNext}>{playing ? 'Adding readings…' : 'Show the next readings'}</button>]
+          : ['The result is not confirmed', 'The recording has ended and the conditions below are not all met.', null],
+    Verified: ['Closed: the repair worked', 'New readings confirmed the result. Nothing else to do here.', <Link className="btn btn-primary" to="/reports">Go to reports</Link>],
+    'False Positive': ['Closed as a false alarm', 'No leak was found on site. It is not counted in losses.', go('Under Review', 'Reopen', true)],
+  }
+  const [title, text, actions] = next[e.status]
+  const closed = step < 0 || e.status === 'Verified'
 
   return (
-    <Page title={e.equipment} note={`Event #${e.id}, detected ${dt(e.detected_at)} UTC. Source: ${SOURCES[e.source].toLowerCase()}. ${e.active ? 'The leak is ongoing.' : 'The anomaly has ended.'}`}
-      actions={<Link className="btn btn-plain" to="/events">All events</Link>}>
-      {e.repeat_of_id && <p className="rounded-2xl bg-serious/15 px-5 py-4">This anomaly appeared after the repair of <Link className="link" to={`/events/${e.repeat_of_id}`}>event #{e.repeat_of_id}</Link>.</p>}
-      {e.repeat_event_ids.length > 0 && <p className="rounded-2xl bg-serious/15 px-5 py-4">The anomaly came back after the repair: <Link className="link" to={`/events/${e.repeat_event_ids[0]}`}>event #{e.repeat_event_ids[0]}</Link>. Work continues there.</p>}
+    <Page title={e.equipment} note={`Alert #${e.id}. Detected ${dt(e.detected_at)} UTC. ${e.active ? 'Gas is still leaking.' : `No gas detected since ${dt(e.ended_at)} UTC.`}`}
+      actions={<Link className="btn btn-plain" to="/events">All alerts</Link>}>
+      {e.repeat_of_id && <p className="notice bg-warning-soft">Gas appeared here again after the repair in <Link className="link" to={`/events/${e.repeat_of_id}`}>alert #{e.repeat_of_id}</Link>.</p>}
 
-      <div className="grid items-start gap-6 xl:grid-cols-[1fr_24rem]">
-        <aside className="grid min-w-0 gap-6 md:grid-cols-2 xl:order-2 xl:grid-cols-1">
-          <Panel title="Progress">
-            {step < 0 ? <StatusTag s={e.status} /> : (
-              <ol>
-                {STEPS.map((s, i) => (
-                  <li key={s} className="relative flex gap-3 pb-3.5 last:pb-0" aria-current={i === step ? 'step' : undefined}>
-                    {i < STEPS.length - 1 && <span className={`absolute top-4 left-[7px] h-full w-0.5 ${i < step ? 'bg-accent' : 'bg-line'}`} />}
-                    <span className={`relative mt-1 size-4 shrink-0 rounded-full border-2 ${i < step ? 'border-accent bg-accent' : i === step ? 'border-accent bg-bg ring-4 ring-accent/20' : 'border-line bg-panel'}`} />
-                    <span className={i === step ? 'font-semibold' : i < step ? '' : 'text-muted'}>{meta.statuses[s]}</span>
-                  </li>
-                ))}
-              </ol>
-            )}
-            <div className="mt-6 space-y-2">
-              {engineer ? <>
-                {e.allowed.map(a => (
-                  <button key={a.status} disabled={busy || !!a.blocked} onClick={() => setStatus(a.status)} className={`btn w-full ${a.status === 'False Positive' ? 'btn-plain' : 'btn-primary'}`}>
-                    {e.status === 'False Positive' ? 'Return to review' : ACTIONS[a.status]}
-                  </button>
-                ))}
-                {e.allowed.filter(a => a.blocked).map(a => <p key={a.status} className="text-sm text-muted">{a.blocked}.</p>)}
-                {e.status === 'Verified' && <><p className="text-sm text-good">Event closed, the result is confirmed by readings.</p><Link className="btn btn-primary w-full" to="/reports">Go to report</Link></>}
-              </> : <p className="text-sm text-muted">Engineers change statuses and tasks. Switch the role in the menu.</p>}
-            </div>
-          </Panel>
-
-          {c.repaired_at && (
-            <Panel title="Before and after repair">
-              <div className="flex items-end justify-between gap-3">
-                <Stat label="Before, ppm" value={num(c.ppm_before, 1)} />
-                <span className="pb-1 text-2xl text-muted" aria-hidden="true">→</span>
-                <Stat label="After, ppm" value={c.ppm_after === null ? 'none' : <span className={c.can_verify ? 'text-good' : 'text-serious'}>{num(c.ppm_after, 1)}</span>} />
-              </div>
-              <ul className="mt-5 space-y-2.5 text-sm">
-                {c.checks.map(x => <li key={x.key} className="flex gap-2.5"><span aria-hidden="true" className={x.passed ? 'text-good' : 'text-serious'}>{x.passed ? '✓' : '✕'}</span><span>{x.label}<span className="block text-muted">{x.detail}</span><span className="sr-only">{x.passed ? ' (met)' : ' (not met)'}</span></span></li>)}
-              </ul>
-              {c.saved_m3_observed !== null && <div className="mt-5 border-t border-line pt-4 text-sm">
-                <p>Saved over {num(c.span_h)} h: {num(c.saved_m3_observed)} m³, {money(c.savings_observed)}</p>
-                <p className="mt-1">{c.forecast_days}-day forecast: {num(c.saved_m3_forecast!)} m³, {money(c.savings_forecast)}</p>
-                <p className="mt-2 text-muted">The forecast assumes the leak would have continued at the same rate without the repair.</p>
-              </div>}
-              {engineer && e.status === 'Repaired' && c.span_h < 168 && !e.repeat_event_ids.length && (
-                <div className="mt-5 border-t border-line pt-4">
-                  <p className="mb-3 text-sm text-muted">Add 48 hours of synthetic readings and choose the repair outcome.</p>
-                  <div className="space-y-2">
-                    <button className="btn btn-primary w-full" disabled={busy} onClick={() => act('POST', `/api/events/${id}/simulate`, { outcome: 'success' }, 'Added 48 h of readings: repair succeeded')}>Repair succeeded</button>
-                    <button className="btn btn-plain w-full" disabled={busy} onClick={() => act('POST', `/api/events/${id}/simulate`, { outcome: 'failure' }, 'Added 48 h of readings: leak remains')}>Leak remains</button>
-                  </div>
-                </div>
-              )}
-            </Panel>
-          )}
-
-          <Panel title="Repair task">
-            {e.task && !editing && (
-              <div className="space-y-4">
-                <p>{e.task.description}</p>
-                <dl className="grid grid-cols-2 gap-3 text-sm">
-                  <div><dt className="text-muted">Assignee</dt><dd>{e.task.assigned_to}</dd></div>
-                  <div><dt className="text-muted">Estimate</dt><dd>{money(e.task.repair_cost)}</dd></div>
-                  <div><dt className="text-muted">Due</dt><dd>{date(e.task.planned_date)}{e.task.overdue && <span className="block text-serious">overdue</span>}</dd></div>
-                  <div><dt className="text-muted">Completed</dt><dd>{e.task.completed_date ? dt(e.task.completed_date) : 'not yet'}</dd></div>
-                </dl>
-                {engineer && canEdit && <button className="btn btn-plain" onClick={() => setEditing(true)}>Edit task</button>}
-              </div>
-            )}
-            {engineer && (canTask || editing) && (
-              <TaskForm e={e} busy={busy} now={meta.model_now} cancel={editing ? () => setEditing(false) : undefined}
-                save={async body => {
-                  const ok = await act(e.task ? 'PUT' : 'POST', e.task ? `/api/tasks/${e.task.id}` : `/api/events/${id}/task`, body, e.task ? 'Task updated' : 'Task created')
-                  if (ok) setEditing(false)
-                }} />
-            )}
-            {!e.task && !(engineer && canTask) && <p className="text-muted">This event has no task.</p>}
-          </Panel>
-        </aside>
-
-        <div className="min-w-0 space-y-6">
-          <Panel title="Why it was flagged">
-            <p className="mb-5 max-w-3xl">{e.reason}</p>
-            {series.data ? <PpmChart data={series.data} baseline={e.baseline_ppm} repairedAt={c.repaired_at} /> : <Loading error={series.error} retry={series.reload} />}
-            <p className="mt-1 text-sm text-muted">Confidence {pct(e.confidence)}: how well the rules and Isolation Forest agree. It is not the probability of a leak.</p>
-          </Panel>
-
-          <div className="grid gap-6 lg:grid-cols-2">
-            <Panel title="What it costs" note="A scenario estimate, not an actual loss">
-              <div className="figure text-7xl">{money(e.loss)}</div>
-              <RangeBar min={e.loss_min} base={e.loss} max={e.loss_max} />
-              <dl className="mt-6 space-y-2.5 border-t border-line pt-5 text-sm">
-                {[['Emission rate', `(${num(e.mean_ppm, 1)} − ${num(e.baseline_ppm, 1)}) ppm × ${num(e.kg_h_per_ppm, 2)} = ${num(e.rate, 1)} kg/h`],
-                  ['Methane mass', `${num(e.rate, 1)} kg/h × ${num(e.duration_h, 1)} h = ${num(k.mass_kg)} kg`],
-                  ['Gas volume', `${num(k.mass_kg)} / (${num(k.density, 3)} × ${num(k.methane_fraction, 2)}) = ${num(k.volume_m3)} m³`],
-                  ['Cost', `${num(k.volume_m3)} m³ × $${num(k.price_per_m3, 2)} = ${money(e.loss)}`],
-                  ['Range', `emission rate uncertainty ±${pct(k.uncertainty)}`]].map(([a, b]) => (
-                  <div key={a}><dt className="text-muted">{a}</dt><dd className="tabular-nums">{b}</dd></div>
-                ))}
-              </dl>
-            </Panel>
-            <Panel title="How urgent it is" note="Points contributed by each factor">
-              <div className="flex flex-wrap items-end gap-x-4 gap-y-2"><span className="figure text-7xl">{num(e.priority_score)}</span><span className="pb-1.5"><span className="block text-sm text-muted">out of 100</span><PriorityTag p={e.priority} /></span></div>
-              <ul className="mt-6 space-y-3.5">
-                {e.factors.map(f => (
-                  <li key={f.key}>
-                    <div className="mb-1.5 flex justify-between gap-3 text-sm"><span>{f.label} <span className="text-muted">{f.input}</span></span><span className="whitespace-nowrap tabular-nums">{num(f.points, 1)} / {f.max}</span></div>
-                    <div className="h-1.5 rounded-full bg-raised" style={{ width: `${f.max * 5}%` }}><div className="h-full rounded-full bg-accent" style={{ width: `${(f.points / f.max) * 100}%` }} /></div>
-                  </li>
-                ))}
-              </ul>
-            </Panel>
+      <section className={`rounded-2xl border-2 bg-panel p-5 sm:p-7 ${closed ? 'border-line' : 'border-accent'}`} aria-labelledby="next">
+        <div className="grid gap-7 lg:grid-cols-[1fr_17rem]">
+          <div className="min-w-0">
+            {!closed && <p className="font-medium text-accent">Next step</p>}
+            <h2 id="next" className="!text-2xl">{title}</h2>
+            <p className="mt-1.5 max-w-2xl text-lg">{text}</p>
+            {engineer || e.status === 'Verified' || (e.status === 'Repaired' && !c.can_verify) ? actions && <div className="mt-5 flex flex-wrap items-start gap-3">{actions}</div>
+              : <div className="mt-5"><p className="mb-3 text-muted">Only engineers can change this event.</p><button className="btn btn-plain" onClick={() => switchRole('engineer')}>Switch to engineer</button></div>}
           </div>
-
-          <Panel title="History">
-            <form onSubmit={addComment} className="mb-6 flex flex-col gap-2 sm:flex-row">
-              <input className="field" aria-label="Comment" placeholder="Comment" maxLength={1000} value={comment} onChange={x => setComment(x.target.value)} />
-              <button className="btn btn-plain" disabled={busy || !comment.trim()}>Add</button>
-            </form>
-            <ol className="space-y-3.5 text-sm">
-              {e.history.map(h => (
-                <li key={h.id} className="grid gap-x-4 sm:grid-cols-[9rem_1fr]">
-                  <span className="text-muted tabular-nums">{dt(h.at)}</span>
-                  <span className="min-w-0"><span className="font-medium">{h.actor}</span>{h.status && <>: {meta.statuses[h.status].toLowerCase()}</>}{h.text && <span className="block break-words text-muted">{h.text}</span>}</span>
+          {step < 0 ? <div><StatusTag s={e.status} /></div> : (
+            <ol aria-label="Progress">
+              {STEPS.map((s, i) => (
+                <li key={s} className="relative flex gap-3 pb-2.5 last:pb-0" aria-current={i === step ? 'step' : undefined}>
+                  {i < STEPS.length - 1 && <span aria-hidden="true" className={`absolute top-5 left-[9px] h-full w-0.5 ${i < step ? 'bg-accent' : 'bg-line'}`} />}
+                  <span aria-hidden="true" className={`relative mt-0.5 grid size-5 shrink-0 place-items-center rounded-full border-2 text-xs font-bold text-white ${i < step || e.status === 'Verified' ? 'border-accent bg-accent' : i === step ? 'border-accent bg-white ring-4 ring-accent-soft' : 'border-[#6d8388] bg-white'}`}>{(i < step || e.status === 'Verified') && '✓'}</span>
+                  <span className={i === step ? 'font-semibold' : i < step ? '' : 'text-muted'}>{meta.statuses[s]}</span>
                 </li>
               ))}
             </ol>
-          </Panel>
+          )}
         </div>
+      </section>
+
+      {c.repaired_at && (
+        <Panel title="Did the repair work?" note="Leak rate before and after, estimated from sensor readings and wind">
+          <div className="grid gap-7 lg:grid-cols-2">
+            <div>
+              <div className="flex flex-wrap gap-x-10 gap-y-4">
+                <Stat label="Before" value={`${num(c.rate_before, 2)} kg/h`} />
+                <Stat label="After" value={c.rate_after === null ? 'No readings yet' : <span className={c.can_verify ? 'text-good' : ''}>{num(c.rate_after, 2)} kg/h</span>} />
+              </div>
+              {c.saved_m3_observed !== null && <p className="mt-5">Gas saved over the next {c.forecast_days} days: about <b className="font-semibold">{num(c.saved_m3_forecast!)} m³</b>, worth <b className="font-semibold">{money(c.savings_forecast)}</b>. This assumes the leak would have continued at the same rate.</p>}
+            </div>
+            <ul className="space-y-3">
+              {c.checks.map(x => <li key={x.key} className="flex gap-3"><span aria-hidden="true" className={`mt-0.5 grid size-6 shrink-0 place-items-center rounded-full text-sm font-bold text-white ${x.passed ? 'bg-good' : 'bg-[#5b6f76]'}`}>{x.passed ? '✓' : '–'}</span><span><span className="font-medium">{x.label}</span><span className="sr-only">{x.passed ? ' (met)' : ' (not met yet)'}</span><span className="block text-muted">{x.detail}</span></span></li>)}
+            </ul>
+          </div>
+        </Panel>
+      )}
+
+      <Panel title="What the sensors saw">
+        {series.data ? <PpmChart data={series.data} repairedAt={c.repaired_at} /> : <Loading error={series.error} retry={series.reload} />}
+        <div className="mt-5 grid gap-6 border-t border-line pt-5 lg:grid-cols-2">
+          <div><h3>Why this is an alert</h3><p className="mt-1">{e.reason}</p><p className="mt-2 text-muted">Confidence {pct(e.confidence)}. It shows how well the detection methods agree, not the chance of a leak. Source: {SOURCES[e.source].toLowerCase()}.</p></div>
+          {e.meter && <div><h3>What really happened</h3><p className="mt-1">{e.meter.unit ? <>The test site released gas from the <b className="font-semibold">{e.meter.unit.toLowerCase()}</b> at <b className="font-semibold">{num(e.meter.rate!, 2)} kg/h</b>. The system estimated {num(e.rate, 2)} kg/h{e.meter.unit === e.equipment ? ' and picked the right unit.' : ` and pointed to the wrong unit (${unit}).`}</> : 'The test site was not releasing gas at this time, so this is a false alarm.'}</p><p className="mt-2 text-muted">A flow meter recorded this. The detector never sees it, and a normal site would not have it.</p></div>}
+        </div>
+      </Panel>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Panel title="What it costs" note={`If the leak runs for ${k.forecast_days} days without repair`}>
+          <p className="figure text-5xl">{money(e.loss_forecast)}</p>
+          <RangeBar min={e.loss_forecast / k.uncertainty} base={e.loss_forecast} max={e.loss_forecast * k.uncertainty} />
+          <p className="mt-4">Lost during this event: <b className="font-semibold">{money(e.loss)}</b> (from {money(e.loss_min)} to {money(e.loss_max)}).</p>
+          <details className="mt-3">
+            <summary className="link inline-block py-2">How this is calculated</summary>
+            <dl className="mt-2 space-y-2.5">
+              {[['Methane mass', `${num(e.rate, 2)} kg/h × ${num(e.duration_h, 1)} h = ${num(k.mass_kg, 1)} kg`],
+                ['Gas volume', `${num(k.mass_kg, 1)} kg ÷ (${num(k.density, 3)} × ${num(k.methane_fraction, 2)}) = ${num(k.volume_m3, 1)} m³`],
+                ['Cost of this event', `${num(k.volume_m3, 1)} m³ × $${num(k.price_per_m3, 2)} = ${money(e.loss)}`],
+                ['Range', `The true leak rate may be ${num(k.uncertainty, 1)} times lower or higher`]].map(([a, b]) => (
+                <div key={a}><dt className="text-muted">{a}</dt><dd className="tabular-nums">{b}</dd></div>
+              ))}
+            </dl>
+          </details>
+        </Panel>
+        <Panel title="How urgent it is" note="Seven factors add up to a score from 0 to 100">
+          <p className="flex flex-wrap items-end gap-x-4 gap-y-2"><span className="figure text-5xl">{num(e.priority_score)}</span><span className="text-lg"><PriorityTag p={e.priority} /></span></p>
+          <ul className="mt-5 space-y-3">
+            {e.factors.map(f => (
+              <li key={f.key}>
+                <div className="mb-1 flex justify-between gap-3"><span>{f.label} <span className="text-muted">{f.input}</span></span><span className="whitespace-nowrap tabular-nums">{num(f.points, 1)} of {f.max}</span></div>
+                <div aria-hidden="true" className="h-2 rounded-full bg-raised" style={{ width: `${f.max * 5}%` }}><div className="h-full rounded-full bg-accent" style={{ width: `${(f.points / f.max) * 100}%` }} /></div>
+              </li>
+            ))}
+          </ul>
+        </Panel>
+
+        {e.task && <Panel title="Repair task">
+          {editing ? <TaskForm e={e} busy={busy} save={saveTask} cancel={() => setEditing(false)} /> : (
+            <div className="space-y-4">
+              <p>{e.task.description}</p>
+              <dl className="grid grid-cols-2 gap-4">
+                <div><dt className="text-muted">Who</dt><dd>{e.task.assigned_to}</dd></div>
+                <div><dt className="text-muted">Cost</dt><dd>{money(e.task.repair_cost)}</dd></div>
+                <div><dt className="text-muted">Due</dt><dd>{date(e.task.planned_date)}{e.task.overdue && <span className="block font-medium text-critical">Overdue</span>}</dd></div>
+                <div><dt className="text-muted">Finished</dt><dd>{e.task.completed_date ? dt(e.task.completed_date) : 'Not yet'}</dd></div>
+              </dl>
+              {engineer && canEdit && <button className="btn btn-plain" onClick={() => setEditing(true)}>Edit task</button>}
+            </div>
+          )}
+        </Panel>}
+
+        <Panel title="History" className={e.task ? '' : 'lg:col-span-2'}>
+          <ol className="space-y-3.5">
+            {e.history.map(h => (
+              <li key={h.id}>
+                <span className="font-medium">{h.status ? meta.statuses[h.status] : h.kind === 'comment' ? 'Comment' : 'Task'}</span> <span className="text-muted">{h.actor}, {dt(h.at)}</span>
+                {h.text && <span className="block break-words">{h.text}</span>}
+              </li>
+            ))}
+          </ol>
+          <form onSubmit={addComment} className="mt-6 flex flex-col gap-3 border-t border-line pt-5 sm:flex-row sm:items-end">
+            <div className="flex-1"><Field label="Add a comment"><input className="field" maxLength={1000} value={comment} onChange={x => setComment(x.target.value)} /></Field></div>
+            <button className="btn btn-plain" disabled={busy || !comment.trim()}>Add</button>
+          </form>
+        </Panel>
       </div>
     </Page>
   )
 }
 
-function TaskForm({ e, busy, now, save, cancel }: { e: EventDetail; busy: boolean; now: string; save: (b: unknown) => void; cancel?: () => void }) {
+function TaskForm({ e, busy, save, cancel }: { e: EventDetail; busy: boolean; save: (b: unknown) => void; cancel?: () => void }) {
+  const { meta } = useApp()
   const t = e.task
-  const due = new Date(Date.parse(`${now.slice(0, 10)}T00:00:00Z`) + 86400000).toISOString().slice(0, 10)
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const later = (n: number) => new Date(Date.parse(`${meta.model_now.slice(0, 10)}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10)
+  const due = days(meta.model_now, later(14)), old = t?.planned_date.slice(0, 10)
+  if (old && !due.includes(old)) due.unshift(old)
+  const submit = (f: FormEvent<HTMLFormElement>) => {
+    f.preventDefault()
+    const form = f.currentTarget, d = new FormData(form), text = (k: string) => String(d.get(k)).trim(), cost = Number(text('cost'))
+    const bad: Record<string, string> = {}
+    if (text('what').length < 2) bad.what = 'Describe the work.'
+    if (text('who').length < 2) bad.who = 'Enter a name or a team.'
+    if (!text('cost') || !(cost >= 0 && cost <= 1e7)) bad.cost = 'Enter an amount from 0 to 10,000,000.'
+    setErrors(bad)
+    const first = Object.keys(bad)[0]
+    if (first) return (form.elements.namedItem(first) as HTMLElement).focus()
+    save({ assigned_to: text('who'), description: text('what'), repair_cost: cost, planned_date: text('due') })
+  }
   return (
-    <form className="grid gap-3 sm:grid-cols-2" onSubmit={f => {
-      f.preventDefault()
-      const d = new FormData(f.currentTarget)
-      save({ assigned_to: d.get('who'), description: d.get('what'), repair_cost: Number(d.get('cost')), planned_date: d.get('due') })
-    }}>
-      <div className="sm:col-span-2"><Field label="What to do"><textarea name="what" required minLength={2} maxLength={500} rows={2} className="field" defaultValue={t?.description ?? 'Locate the leak, fix it and check for tightness.'} /></Field></div>
-      <div className="sm:col-span-2"><Field label="Assignee"><input name="who" required minLength={2} maxLength={120} className="field" defaultValue={t?.assigned_to ?? 'Shift mechanic'} /></Field></div>
-      <Field label="Estimate, $" hint={t ? undefined : 'Typical cost for this unit'}><input name="cost" type="number" required min={0} max={10000000} step="any" className="field" defaultValue={t?.repair_cost ?? e.typical_repair_cost} /></Field>
-      <Field label="Due"><input name="due" type="date" required min={t ? undefined : now.slice(0, 10)} className="field" defaultValue={t?.planned_date.slice(0, 10) ?? due} /></Field>
-      <div className="flex gap-2 sm:col-span-2">
-        <button className="btn btn-primary" disabled={busy}>{t ? 'Save' : 'Create task'}</button>
+    <form noValidate className="grid w-full max-w-2xl gap-4 sm:grid-cols-2" onSubmit={submit}>
+      <div className="sm:col-span-2"><Field label="What needs to be done" error={errors.what}><textarea name="what" maxLength={500} rows={2} className="field" defaultValue={t?.description ?? 'Find the leak, fix it and check that it is tight.'} /></Field></div>
+      <div className="sm:col-span-2"><Field label="Who will do it" error={errors.who}><input name="who" maxLength={120} className="field" defaultValue={t?.assigned_to ?? 'Shift mechanic'} /></Field></div>
+      <Field label="Repair cost, $" hint={t ? undefined : 'Typical cost for this unit (demo value)'} error={errors.cost}><input name="cost" inputMode="decimal" className="field" defaultValue={t?.repair_cost ?? e.typical_repair_cost} /></Field>
+      <Field label="Finish by"><select name="due" className="field" defaultValue={old ?? later(1)}>{due.map(d => <option key={d} value={d}>{date(d)}</option>)}</select></Field>
+      <div className="flex flex-wrap gap-3 sm:col-span-2">
+        <button className="btn btn-primary" disabled={busy}>{t ? 'Save task' : 'Create repair task'}</button>
         {cancel && <button type="button" className="btn btn-plain" onClick={cancel}>Cancel</button>}
       </div>
     </form>

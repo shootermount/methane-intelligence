@@ -4,7 +4,7 @@ import hmac
 import os
 import secrets
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, UploadFile
@@ -103,14 +103,10 @@ class TaskIn(BaseModel):
     planned_date: date
 
 
-class SimulateIn(BaseModel):
-    outcome: Literal["success", "failure"]
-
-
 class SettingsIn(BaseModel):
     price_per_m3: float = Field(gt=0, le=100, allow_inf_nan=False)
     methane_fraction: float = Field(ge=0.5, le=1, allow_inf_nan=False)
-    uncertainty: float = Field(ge=0, le=0.9, allow_inf_nan=False)
+    uncertainty: float = Field(ge=1, le=10, allow_inf_nan=False)  # factor
     forecast_days: int = Field(ge=1, le=365)
 
 
@@ -127,8 +123,9 @@ def login(body: Login):
 @app.get("/api/meta", dependencies=[AnyRole])
 def meta(db: Read):
     f = views.map_objects(db)
-    return {"model_now": sv.model_now(db), "facility": f["facility"]["name"], "statuses": sv.STATUSES,
-            "equipment": [{"code": e["code"], "name": e["name"]} for e in f["equipment"]],
+    return {"model_now": sv.model_now(db), "model_start": sv.model_start(db), "hours_left": sv.hours_left(db),
+            "facility": f["facility"]["name"], "statuses": sv.STATUSES,
+            "equipment": [{"code": e["code"], "name": e["name"]} for e in f["equipment"]], "sensors": len(f["sensors"]),
             "settings": sv.get_settings(db)}
 
 
@@ -148,8 +145,13 @@ def analytics(db: Read):
 
 
 @app.get("/api/quality", dependencies=[AnyRole])
-def quality(db: Read):
-    return views.quality(db)
+def quality():
+    return views.quality()
+
+
+@app.get("/api/satellite", dependencies=[AnyRole])
+def satellite():
+    return views.satellite()
 
 
 @app.get("/api/events", dependencies=[AnyRole])
@@ -205,6 +207,8 @@ def update_task(task_id: int, body: TaskIn, db: Write, actor: Engineer):
         raise HTTPException(404, "Task not found")
     if task.event.status in sv.CLOSED:
         raise HTTPException(409, "A closed task cannot be edited")
+    if body.planned_date < sv.model_now(db).date() and body.planned_date != task.planned_date.date():
+        raise HTTPException(422, "The due date cannot be earlier than the current demo time")
     task.assigned_to, task.description, task.repair_cost = body.assigned_to, body.description, body.repair_cost
     task.planned_date = datetime.combine(body.planned_date, datetime.max.time().replace(microsecond=0))
     sv.log(db, task.leak_event_id, sv.model_now(db), actor, "task",
@@ -220,14 +224,11 @@ def tasks(db: Read):
     return [views.task_row(e, now) for e in views.all_events(db) if e.task]
 
 
-@app.post("/api/events/{event_id}/simulate")
-def simulate(event_id: int, body: SimulateIn, db: Write, _: Engineer):
-    ev = get_event(db, event_id)
-    done = ev.task.completed_date if ev.task else None
-    if done and sv.model_now(db) - done >= timedelta(days=7):
-        raise HTTPException(409, "The 7-day verification window is already full of readings")
-    sv.simulate_after_repair(db, ev, body.outcome == "success")
-    return saved(db, ev)
+@app.post("/api/demo/next", dependencies=[AnyRole])
+def play_next(db: Write):
+    result = sv.play_next(db)
+    db.commit()
+    return result
 
 
 @app.post("/api/readings/upload")

@@ -22,15 +22,15 @@ class LossEstimate:
 
 
 def estimate_loss(
-    rate_kg_h: float, hours: float, methane_fraction: float, price_per_m3: float, uncertainty: float
+    rate_kg_h: float, hours: float, methane_fraction: float, price_per_m3: float, uncertainty_factor: float
 ) -> LossEstimate:
-    """uncertainty: relative uncertainty of the emission rate, 0.35 means ±35%."""
+    """uncertainty_factor: 3 means the true rate may be 3 times lower or higher."""
     if price_per_m3 < 0:
         raise ValueError("Price cannot be negative")
-    if not 0 <= uncertainty < 1:
-        raise ValueError("Uncertainty must be within [0, 1)")
+    if uncertainty_factor < 1:
+        raise ValueError("Uncertainty factor cannot be below 1")
     volume = gas_volume_m3(rate_kg_h, hours, methane_fraction)
     base = volume * price_per_m3
     return LossEstimate(
-        rate_kg_h * hours, volume, base * (1 - uncertainty), base, base * (1 + uncertainty)
+        rate_kg_h * hours, volume, base / uncertainty_factor, base, base * uncertainty_factor
     )

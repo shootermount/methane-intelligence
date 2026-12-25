@@ -10,7 +10,6 @@
   },
   "dependencies": {
     "@fontsource/onest": "^5.3.2",
-    "@fontsource/sofia-sans-extra-condensed": "^5.3.1",
     "leaflet": "^1.9.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

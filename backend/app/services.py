@@ -1,27 +1,25 @@
 """Business logic: detection, events, statuses, tasks and repair verification."""
 import io
 import threading
-from collections import defaultdict
 from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.orm import Session
 
-from . import detection, finance, priority, verification
+from . import dataset, detection, finance, priority, verification
 from .db import Base, SessionLocal, engine
-from .models import (Company, Equipment, EventHistory, Facility, LeakEvent, MaintenanceTask,
+from .models import (Company, Equipment, EventHistory, Facility, LeakEvent, MaintenanceTask, Sensor,
                      SensorReading, Setting, VerificationRecord)
-from .simulator import DEMO_LEAKS, FACILITY, SPEC_BY_CODE, SPECS, STEP_H, Leak, dataset, generate
 
 LOCK = threading.RLock()  # writes and recalculation run one at a time
+SEED_VERSION = 3  # raise it when seed data or tables change: an older database is rebuilt on start
 
 STATUSES = {
     "Detected": "Detected", "Under Review": "Under review", "Confirmed": "Confirmed",
-    "Repair Scheduled": "Repair scheduled", "In Progress": "In progress",
-    "Repaired": "Repaired", "Verified": "Verified",
-    "False Positive": "False positive",
+    "Repair Scheduled": "Repair scheduled", "In Progress": "Repair in progress",
+    "Repaired": "Repaired", "Verified": "Verified", "False Positive": "False alarm",
 }
 TRANSITIONS = {
     "Detected": ["Under Review", "False Positive"],
@@ -35,8 +33,9 @@ TRANSITIONS = {
 }
 CLOSED = {"Repaired", "Verified", "False Positive"}
 CONFIRMED = {"Confirmed", "Repair Scheduled", "In Progress", "Repaired", "Verified"}
-DEFAULTS = {"price_per_m3": 0.30, "methane_fraction": 0.92, "uncertainty": 0.35, "forecast_days": 30}
-AFTER_WINDOW = timedelta(days=7)
+# $0.30 per m³ is the Henry Hub spot price for May 2022 ($8.14 per MMBtu), when the data was recorded.
+DEFAULTS = {"price_per_m3": 0.30, "methane_fraction": 0.92, "uncertainty": 3, "forecast_days": 30}
+AFTER_WINDOW = timedelta(hours=48)
 
 
 class DomainError(Exception):
@@ -54,97 +53,81 @@ def model_now(db: Session) -> datetime:
     return db.scalar(select(func.max(SensorReading.recorded_at)))
 
 
+def model_start(db: Session) -> datetime:
+    return db.scalar(select(func.min(SensorReading.recorded_at)))
+
+
 def log(db, event_id, at, actor, kind, text="", status=None):
     db.add(EventHistory(leak_event_id=event_id, at=at, actor=actor, kind=kind, text=text, status=status))
 
 
-def readings_df(db: Session) -> pd.DataFrame:
-    rows = db.execute(
-        select(SensorReading.id, Equipment.code, SensorReading.recorded_at, SensorReading.methane_concentration,
-               SensorReading.pressure, SensorReading.temperature, SensorReading.gas_flow,
-               SensorReading.source, SensorReading.true_rate).join(Equipment)
-    ).all()
-    df = pd.DataFrame(rows, columns=["id", "code", "recorded_at", "methane_concentration", "pressure",
-                                     "temperature", "gas_flow", "source", "true_rate"])
-    df["recorded_at"] = pd.to_datetime(df["recorded_at"])
-    df["true_rate"] = pd.to_numeric(df["true_rate"])
-    return df
-
-
 # ---------- detection ----------
 
+_signal: tuple[tuple, detection.Signal] | None = None
+
+
+def get_signal(db: Session) -> detection.Signal:
+    """Processed site signal, cached until readings change."""
+    global _signal
+    key = tuple(db.execute(select(func.max(SensorReading.id), func.count(), func.max(SensorReading.recorded_at))).one())
+    if _signal is None or _signal[0] != key:
+        rows = db.execute(select(SensorReading.recorded_at, Sensor.name, SensorReading.methane, SensorReading.wind_speed,
+                                 SensorReading.wind_direction).join(Sensor)).all()
+        d = pd.DataFrame(rows, columns=["time", "sensor", "methane", "wind_speed", "wind_direction"])
+        d["time"] = pd.to_datetime(d["time"])
+        d[["wind_speed", "wind_direction"]] = d[["wind_speed", "wind_direction"]].astype(float)
+        _signal = key, detection.detect(detection.build(d, dataset.sensors(), dataset.units()))
+    return _signal[1]
+
+
 def run_detection(db: Session, actor: str = "System") -> list[int]:
-    """Recomputes anomalies over the whole series and updates events. Returns new event ids."""
-    d = detection.detect(readings_df(db))
-    db.execute(update(SensorReading), [
-        {"id": int(i), "rule_flag": bool(r), "if_flag": bool(f), "is_anomaly": bool(a)}
-        for i, r, f, a in zip(d["id"], d["rule_flag"], d["if_flag"], d["is_anomaly"])
-    ])
+    """Recomputes events over the whole series. Returns new event ids."""
+    s = get_signal(db)
     equipment = {e.code: e for e in db.scalars(select(Equipment))}
-    last_seen = {}
-    for code, g in d.groupby("code"):
-        equipment[code].baseline_ppm = float(g["base"].iloc[0])
-        equipment[code].sigma_ppm = float(g["sigma"].iloc[0])
-        last_seen[code] = g["recorded_at"].iloc[-1]
-
     events = db.scalars(select(LeakEvent).order_by(LeakEvent.detected_at)).all()
-    code_of = {e.id: c for c, e in equipment.items()}
-    splits = defaultdict(list)
-    for ev in events:
-        if ev.task and ev.task.completed_date:
-            splits[code_of[ev.equipment_id]].append(ev.task.completed_date)
-
+    done = {e.id: e.task.completed_date for e in events if e.task and e.task.completed_date}
     gap = timedelta(hours=detection.GAP_H)
-    taken, new_ids = set(), []
-    for seg in sorted(detection.segments(d, splits), key=lambda s: s.start):
-        eq = equipment[seg.code]
+    now, taken, new_ids = s.table.index[-1], set(), []
+    csv_times = set(db.scalars(select(SensorReading.recorded_at).where(SensorReading.source == "csv")))
+
+    for seg in detection.find_events(s, list(done.values())):
         start, end = seg.start.to_pydatetime(), seg.end.to_pydatetime()
-        match = None
-        for ev in events:
-            done = ev.task.completed_date if ev.task else None
-            same_side = done is None or start <= done
-            if (ev.equipment_id == eq.id and ev.id not in taken and same_side
-                    and start <= ev.ended_at + gap and ev.detected_at <= end + gap):
-                match = ev
-                break
+        match = next((e for e in events if e.id not in taken and (e.id not in done or start <= done[e.id])
+                      and start <= e.ended_at + gap and e.detected_at <= end + gap), None)
         if match:
             taken.add(match.id)
-            if match.status in CLOSED and match.status != "False Positive":
+            if match.id in done:
                 continue  # the repair outcome is already recorded
-        hours = (end - start).total_seconds() / 3600 + STEP_H
-        base = float(seg.rows["base"].iloc[0])
-        mean = float(seg.rows["methane_concentration"].mean())
+        rows = s.table[seg.mask]
+        # Once people work on an event, its unit no longer changes under them.
+        unit = match.equipment if match and match.status != "Detected" else equipment[seg.unit]
         values = dict(
-            detected_at=start, ended_at=end, duration_h=hours,
-            active=last_seen[seg.code] - seg.end <= pd.Timedelta(hours=detection.GAP_H),
-            reason=detection.explain(seg.rows, base), confidence_level=detection.confidence(seg.rows, hours),
-            mean_ppm=mean, peak_ppm=float(seg.rows["methane_concentration"].max()),
-            estimated_emission_rate=max(0.0, (mean - base) * eq.kg_h_per_ppm),
-            detection_source="csv" if (seg.rows["source"] == "csv").mean() > 0.5 else "synthetic",
-        )
+            equipment_id=unit.id, detected_at=start, ended_at=end, duration_h=len(rows) * detection.STEP_H,
+            active=now - seg.end <= gap, reason=detection.explain(rows, seg, equipment[seg.unit].name.lower()),
+            confidence_level=detection.confidence(rows, seg), peak_ppm=float(rows["excess"].max()),
+            estimated_emission_rate=seg.rate,
+            detection_source="csv" if sum(t.to_pydatetime() in csv_times for t in rows.index) > len(rows) / 2 else "recorded")
         if match:
             for k, v in values.items():
                 setattr(match, k, v)
             continue
-        after_repair = [ev for ev in events if ev.equipment_id == eq.id and ev.task and ev.task.completed_date
-                        and ev.task.completed_date < start <= ev.task.completed_date + AFTER_WINDOW]
-        ev = LeakEvent(facility_id=eq.facility_id, equipment_id=eq.id, status="Detected",
-                       repeat_of_id=after_repair[-1].id if after_repair else None, **values)
+        earlier = [e for e in events if e.equipment_id == unit.id and e.id in done and done[e.id] < start <= done[e.id] + AFTER_WINDOW]
+        ev = LeakEvent(facility_id=unit.facility_id, status="Detected", repeat_of_id=earlier[-1].id if earlier else None, **values)
         db.add(ev)
         db.flush()
         text = "Detected automatically. Needs an on-site check."
-        if after_repair:
-            text += f" The anomaly appeared after the repair of event #{after_repair[-1].id}."
-        log(db, ev.id, min(end, start + timedelta(hours=1)), actor, "status", text, "Detected")
+        if earlier:
+            text += f" Gas appeared again after the repair of event #{earlier[-1].id}."
+        log(db, ev.id, min(end, start + timedelta(minutes=30)), actor, "status", text, "Detected")
         new_ids.append(ev.id)
     db.flush()
     recalculate(db)
     return new_ids
 
 
-def loss_for(ev: LeakEvent, s: dict) -> finance.LossEstimate:
-    return finance.estimate_loss(ev.estimated_emission_rate, ev.duration_h, s["methane_fraction"],
-                                 s["price_per_m3"], s["uncertainty"])
+def loss_for(ev: LeakEvent, s: dict, hours: float | None = None) -> finance.LossEstimate:
+    return finance.estimate_loss(ev.estimated_emission_rate, ev.duration_h if hours is None else hours,
+                                 s["methane_fraction"], s["price_per_m3"], s["uncertainty"])
 
 
 def repair_cost(ev: LeakEvent) -> float:
@@ -153,7 +136,7 @@ def repair_cost(ev: LeakEvent) -> float:
 
 def priority_for(ev: LeakEvent, previous: int):
     return priority.score(priority.PriorityInput(
-        rate_kg_h=ev.estimated_emission_rate, loss=ev.financial_loss, hazard=ev.equipment.hazard,
+        rate_kg_h=ev.estimated_emission_rate, loss=ev.loss_forecast, hazard=ev.equipment.hazard,
         peak_ppm=ev.peak_ppm, duration_h=ev.duration_h, criticality=ev.equipment.criticality,
         previous_events=previous, repair_cost=repair_cost(ev)))
 
@@ -167,9 +150,10 @@ def recalculate(db: Session):
     s = get_settings(db)
     events = db.scalars(select(LeakEvent)).all()
     for ev in events:
-        db.refresh(ev, ["task"])
+        db.refresh(ev, ["task", "equipment"])
         loss = loss_for(ev, s)
         ev.financial_loss, ev.loss_min, ev.loss_max = loss.base, loss.minimum, loss.maximum
+        ev.loss_forecast = loss_for(ev, s, s["forecast_days"] * 24).base
         ev.priority_score, ev.priority, _ = priority_for(ev, previous_events(ev, events))
     for rec in db.scalars(select(VerificationRecord)):
         rec.estimated_financial_savings = rec.estimated_saved_gas * s["price_per_m3"]
@@ -178,36 +162,47 @@ def recalculate(db: Session):
 
 # ---------- before and after repair ----------
 
-def comparison(db: Session, ev: LeakEvent) -> dict:
+def comparison(db: Session, ev: LeakEvent, at: datetime | None = None) -> dict:
+    """Compares the leak rate before the repair with recorded readings after it."""
     s = get_settings(db)
     done = ev.task.completed_date if ev.task else None
-    eq = ev.equipment
-    rows = []
-    if done:
-        rows = db.execute(
-            select(SensorReading.recorded_at, SensorReading.methane_concentration, SensorReading.is_anomaly)
-            .where(SensorReading.equipment_id == eq.id, SensorReading.recorded_at > done,
-                   SensorReading.recorded_at <= done + AFTER_WINDOW).order_by(SensorReading.recorded_at)).all()
-    span = (rows[-1][0] - done).total_seconds() / 3600 if rows else 0.0
-    streak = longest = 0
-    for r in rows:
-        streak = streak + 1 if r[2] else 0
-        longest = max(longest, streak)
-    after = float(np.mean([r[1] for r in rows])) if rows else None
+    record = db.scalar(select(VerificationRecord).where(VerificationRecord.leak_event_id == ev.id))
+    fixed = record if at is None else None  # a verified result does not change later
+    if fixed:
+        at = fixed.verification_date
+    useful, span, repeat = 0, 0.0, False
     rate_after = reduction = saved_observed = saved_forecast = None
-    if after is not None:
-        excess = max(ev.mean_ppm - eq.baseline_ppm, 1e-6)
-        rate_after = max(0.0, (after - eq.baseline_ppm) * eq.kg_h_per_ppm)
-        reduction = max(-1.0, min(1.0, 1 - max(0.0, after - eq.baseline_ppm) / excess))
-        cut = max(0.0, ev.estimated_emission_rate - rate_after)
-        saved_observed = finance.gas_volume_m3(cut, span, s["methane_fraction"])
-        saved_forecast = finance.gas_volume_m3(cut, s["forecast_days"] * 24, s["methane_fraction"])
-    ok, checks = verification.evaluate(done is not None, len(rows), span,
-                                       longest >= detection.MIN_POINTS, reduction)
+    if done:
+        sig = get_signal(db)
+        t = sig.table.index
+        until = min(done + AFTER_WINDOW, at) if at else done + AFTER_WINDOW
+        window = np.asarray((t > done) & (t <= until) & (sig.table["readings"] > 0))
+        if window.any():
+            span = (t[window][-1] - pd.Timestamp(done)).total_seconds() / 3600
+        others = np.zeros(len(t), bool)
+        for o in db.scalars(select(LeakEvent).where(LeakEvent.id != ev.id)):
+            if o.equipment_id == ev.equipment_id:
+                repeat |= done < o.detected_at <= until and o.status != "False Positive"
+            else:
+                others |= np.asarray((t >= o.detected_at) & (t <= o.ended_at))
+        # Useful readings: wind blows from this unit to a sensor and no other unit is leaking.
+        use = window & detection.visible(sig, ev.equipment.code) & ~others
+        useful = int(use.sum())
+        if useful:
+            p, e = sig.response[use, sig.units.index(ev.equipment.code)], sig.excess[use]
+            rate_after = float((p * e).sum() / (p * p).sum())
+        if fixed:
+            useful, rate_after = fixed.readings_after, fixed.measurement_after
+        if rate_after is not None:
+            before = max(ev.estimated_emission_rate, 1e-6)
+            reduction = max(-1.0, 1 - rate_after / before)
+            cut = max(0.0, before - rate_after)
+            saved_observed = finance.gas_volume_m3(cut, span, s["methane_fraction"])
+            saved_forecast = finance.gas_volume_m3(cut, s["forecast_days"] * 24, s["methane_fraction"])
+    ok, checks = verification.evaluate(done is not None, useful, span, repeat, reduction)
     price = s["price_per_m3"]
     return {
-        "repaired_at": done, "readings_after": len(rows), "span_h": span,
-        "ppm_before": ev.mean_ppm, "ppm_after": after, "baseline_ppm": eq.baseline_ppm,
+        "repaired_at": done, "readings_after": useful, "span_h": span,
         "rate_before": ev.estimated_emission_rate, "rate_after": rate_after, "reduction": reduction,
         "saved_m3_observed": saved_observed, "saved_m3_forecast": saved_forecast,
         "savings_observed": None if saved_observed is None else saved_observed * price,
@@ -243,12 +238,12 @@ def change_status(db: Session, ev: LeakEvent, new: str, actor: str, text: str = 
     if new == "Repair Scheduled" and not ev.task:
         raise DomainError("Create a repair task first")
     if new == "Verified":
-        cmp = comparison(db, ev)
+        cmp = comparison(db, ev, at)
         if not cmp["can_verify"]:
             failed = "; ".join(f"{c['label']}: {c['detail']}" for c in cmp["checks"] if not c["passed"])
             raise DomainError(f"Cannot mark as Verified. {failed}")
         db.add(VerificationRecord(
-            leak_event_id=ev.id, measurement_before=cmp["ppm_before"], measurement_after=cmp["ppm_after"],
+            leak_event_id=ev.id, measurement_before=cmp["rate_before"], measurement_after=cmp["rate_after"],
             readings_after=cmp["readings_after"], estimated_saved_gas=cmp["saved_m3_forecast"],
             estimated_financial_savings=cmp["savings_forecast"], verification_date=at))
     if new == "Repaired":
@@ -278,49 +273,44 @@ def create_task(db: Session, ev: LeakEvent, actor: str, assigned_to: str, descri
     recalculate(db)
 
 
-# ---------- simulated post-repair readings ----------
+# ---------- readings ----------
 
-def simulate_after_repair(db: Session, ev: LeakEvent, success: bool, hours: int = 48):
-    """Appends synthetic readings for every unit, which moves demo time forward."""
-    if ev.status != "Repaired":
-        raise DomainError("Simulation is available once the repair is completed")
-    target = model_now(db) + timedelta(hours=hours)
-    rng = np.random.default_rng(int(target.timestamp()) % 2**32)
-    active = {e.equipment_id: e for e in db.scalars(select(LeakEvent).where(LeakEvent.active))}
-    for eq in db.scalars(select(Equipment)):
-        last = db.scalar(select(func.max(SensorReading.recorded_at)).where(SensorReading.equipment_id == eq.id))
-        times = pd.date_range(last + timedelta(hours=STEP_H), target, freq="30min")
-        if not len(times):
-            continue
-        rate = active[eq.id].estimated_emission_rate if eq.id in active else 0.0
-        is_leak = eq.id not in active or active[eq.id].status != "False Positive"
-        if eq.id == ev.equipment_id:
-            rate, is_leak = (0.0 if success else ev.estimated_emission_rate * 0.5), True
-        h = np.arange(len(times)) * STEP_H
-        leaks = [Leak(eq.code, 0, 1e9, rate, ramp_h=0, is_leak=is_leak)] if rate else []
-        store(db, generate(SPEC_BY_CODE[eq.code], times, h, leaks, rng, glitches=False), "synthetic")
-    log(db, ev.id, target, "Simulator", "comment",
-        f"Added {hours} h of synthetic readings, scenario: "
-        + ("repair succeeded." if success else "leak only partly fixed."))
-    db.flush()
-    return run_detection(db)
-
-
-def store(db: Session, df: pd.DataFrame, source: str):
-    ids = dict(db.execute(select(Equipment.code, Equipment.id)).all())
-    rows = [{
-        "equipment_id": ids[r.code], "recorded_at": r.recorded_at.to_pydatetime(),
-        "methane_concentration": float(r.methane_concentration), "pressure": float(r.pressure),
-        "temperature": float(r.temperature), "gas_flow": float(r.gas_flow), "source": source,
-        "true_rate": float(r.true_rate) if source == "synthetic" else None,
-    } for r in df.itertuples()]
+def store(db: Session, d: pd.DataFrame, source: str) -> int:
+    """d: time, sensor, methane, wind_speed, wind_direction. Skips readings that already exist."""
+    if d.empty:
+        return 0
+    ids = dict(db.execute(select(Sensor.name, Sensor.id)).all())
+    existing = set(db.execute(select(SensorReading.sensor_id, SensorReading.recorded_at).where(
+        SensorReading.recorded_at >= d["time"].min().to_pydatetime())).all())
+    num = lambda x: None if pd.isna(x) else float(x)
+    rows = [{"sensor_id": ids[r.sensor], "recorded_at": r.time.to_pydatetime(), "methane": float(r.methane),
+             "wind_speed": num(r.wind_speed), "wind_direction": num(r.wind_direction), "source": source}
+            for r in d.itertuples() if (ids[r.sensor], r.time.to_pydatetime()) not in existing]
     if rows:
         db.execute(insert(SensorReading), rows)
+        db.flush()
+    return len(rows)
 
 
-# ---------- CSV ----------
+def next_recorded(db: Session, hours: int = 24) -> pd.DataFrame:
+    now, d = pd.Timestamp(model_now(db)), dataset.recording()
+    return d[(d["time"] > now) & (d["time"] <= now + pd.Timedelta(hours=hours))]
 
-CSV_COLUMNS = ["equipment_id", "recorded_at", "methane_concentration", "pressure", "temperature", "gas_flow"]
+
+def hours_left(db: Session) -> float:
+    return max(0.0, (dataset.recording()["time"].max() - pd.Timestamp(model_now(db))).total_seconds() / 3600)
+
+
+def play_next(db: Session, hours: int = 24) -> dict:
+    """Moves demo time forward through the recording."""
+    d = next_recorded(db, hours)
+    if d.empty:
+        raise DomainError("The recording ends here. Reset the demo to replay it")
+    store(db, d, "recorded")
+    return {"new_events": run_detection(db), "hours_left": hours_left(db)}
+
+
+CSV_COLUMNS = ["time", "sensor", "methane", "wind_speed", "wind_direction"]
 MAX_ROWS = 20000
 
 
@@ -340,114 +330,135 @@ def import_csv(db: Session, content: bytes) -> dict:
     if df.empty:
         raise DomainError("The file has no data rows")
     if len(df) > MAX_ROWS:
-        raise DomainError(f"No more than {MAX_ROWS} rows per upload")
+        raise DomainError(f"No more than {MAX_ROWS:,} rows per upload")
     df = df[CSV_COLUMNS].copy()
     errors = pd.Series("", index=df.index)
-    df["code"] = df["equipment_id"].fillna("").str.strip().str.upper()
-    known = dict(db.execute(select(Equipment.code, Equipment.id)).all())
-    errors[~df["code"].isin(known)] += "unknown unit; "
-    df["recorded_at"] = pd.to_datetime(df["recorded_at"], errors="coerce", utc=True, format="ISO8601").dt.tz_localize(None)
+    df["sensor"] = df["sensor"].fillna("").str.strip().str.upper()
+    errors[~df["sensor"].isin(set(db.scalars(select(Sensor.name))))] += "unknown sensor; "
+    df["time"] = pd.to_datetime(df["time"], errors="coerce", utc=True, format="ISO8601").dt.tz_localize(None).dt.floor("5min")
     now = pd.Timestamp(model_now(db))
-    bad_time = df["recorded_at"].isna()
-    errors[bad_time] += "date is not ISO 8601; "
+    bad_time = df["time"].isna()
+    errors[bad_time] += "time is not ISO 8601; "
     # This limit stops a typo in the year from shifting demo time for the whole system.
-    outside = ~bad_time & ~df["recorded_at"].between(now - pd.Timedelta(days=365), now + pd.Timedelta(days=31))
-    errors[outside] += "date is outside the allowed window; "
-    limits = {"methane_concentration": (0, 1e6), "pressure": (0, 1000), "temperature": (-100, 1000), "gas_flow": (0, 1e7)}
-    for col, (lo, hi) in limits.items():
+    outside = ~bad_time & ~df["time"].between(now - pd.Timedelta(days=31), now + pd.Timedelta(days=7))
+    errors[outside] += "time is outside the allowed window; "
+    limits = {"methane": (0, 1e6, False), "wind_speed": (0, 100, True), "wind_direction": (0, 360, True)}
+    for col, (lo, hi, optional) in limits.items():
+        blank = df[col].fillna("").str.strip() == ""
         df[col] = pd.to_numeric(df[col].str.replace(",", ".", regex=False), errors="coerce")
-        errors[~df[col].between(lo, hi)] += f"{col}: not a number or out of range; "
+        bad_value = ~df[col].between(lo, hi)
+        errors[bad_value & ~(blank & optional)] += f"{col} is not a number or out of range; "
     bad = errors != ""
     samples = [f"Row {i + 2}: {errors[i].rstrip('; ')}" for i in df.index[bad][:5]]
-    good = df[~bad].drop_duplicates(["code", "recorded_at"], keep="last")
-    existing = set(db.execute(select(Equipment.code, SensorReading.recorded_at).join(Equipment)
-                              .where(SensorReading.recorded_at >= good["recorded_at"].min().to_pydatetime())).all()) if len(good) else set()
-    fresh = good[[(c, t.to_pydatetime()) not in existing for c, t in zip(good["code"], good["recorded_at"])]]
-    new_ids = []
-    if len(fresh):
-        store(db, fresh, "csv")
-        db.flush()
-        new_ids = run_detection(db)
-    return {"rows": len(df), "imported": len(fresh), "duplicates": int((~bad).sum()) - len(fresh),
+    good = df[~bad].groupby(["time", "sensor"], as_index=False)[["methane", "wind_speed", "wind_direction"]].last()
+    imported = store(db, good, "csv")
+    new_ids = run_detection(db) if imported else []
+    return {"rows": len(df), "imported": imported, "duplicates": int((~bad).sum()) - imported,
             "rejected": int(bad.sum()), "errors": samples, "new_events": new_ids}
 
 
 def sample_csv(db: Session) -> str:
-    """24 hours of readings right after the current data, with a leak at S-2 in the last 10 hours."""
-    spec = SPEC_BY_CODE["S-2"]
-    last = db.scalar(select(func.max(SensorReading.recorded_at)).join(Equipment).where(Equipment.code == spec.code))
-    times = pd.date_range(last + timedelta(hours=STEP_H), periods=48, freq="30min")
-    df = generate(spec, times, np.arange(48) * STEP_H, [Leak(spec.code, 14, 24, 55)],
-                  np.random.default_rng(77), glitches=False)
-    df["equipment_id"] = df["code"]
-    df["recorded_at"] = df["recorded_at"].dt.strftime("%Y-%m-%dT%H:%M:%S")
-    return df[CSV_COLUMNS].to_csv(index=False)
+    """The next 24 hours of the real recording, or its last 24 hours once it has all been played."""
+    d = next_recorded(db)
+    if d.empty:
+        r = dataset.recording()
+        d = r[r["time"] > r["time"].max() - pd.Timedelta(hours=24)]
+    return d.assign(time=d["time"].dt.strftime("%Y-%m-%dT%H:%M:%S")).to_csv(index=False)
 
 
 # ---------- seed data ----------
 
-def _seed_history(db: Session, start: datetime):
-    """Moves some events through their lifecycle using the same functions as the UI."""
-    def find(code, day):
-        return next(e for e in db.scalars(select(LeakEvent)) if e.equipment.code == code
-                    and abs((e.detected_at - start).total_seconds() / 86400 - day) < 1.5)
+def _seed_history(db: Session):
+    """Example repair history for past events. Readings are real; repairs are illustrative."""
+    ts = lambda text: datetime.strptime(f"2022-05-{text}", "%Y-%m-%d %H:%M")
 
-    def at(day):
-        return start + timedelta(days=day)
+    def find(text):
+        moment = ts(text)
+        return next(e for e in db.scalars(select(LeakEvent)) if e.detected_at <= moment <= e.ended_at)
 
-    def repair(ev, days, who, text, cost, verify_day=None):
-        review, confirm, plan, work, done = days
-        change_status(db, ev, "Under Review", "Engineer", "Site visit with a portable gas analyzer.", at(review))
-        change_status(db, ev, "Confirmed", "Engineer", "Leak confirmed on site.", at(confirm))
-        create_task(db, ev, "Engineer", who, text, cost, at(plan + 1), at(plan))
-        change_status(db, ev, "In Progress", "Engineer", "", at(work))
-        if done:
-            change_status(db, ev, "Repaired", "Engineer", "Work finished.", at(done))
-        if verify_day:
-            change_status(db, ev, "Verified", "Engineer", "Concentration is back to baseline.", at(verify_day))
+    def work(ev, who, text, cost, steps, verified=None):
+        """steps: times of review, confirmation, scheduling, start and completion; may stop early."""
+        names = ["Under Review", "Confirmed", "Repair Scheduled", "In Progress", "Repaired"]
+        notes = ["Site visit with a portable gas analyzer.", "Leak confirmed on site.", "", "", "Work finished."]
+        for name, note, moment in zip(names, notes, steps):
+            if name == "Repair Scheduled":
+                create_task(db, ev, "Engineer", who, text, cost, ts(moment) + timedelta(hours=12), ts(moment))
+            else:
+                change_status(db, ev, name, "Engineer", note, ts(moment))
+        if verified:
+            change_status(db, ev, "Verified", "Engineer", "No gas from this unit after the repair.", ts(verified))
 
-    repair(find("K-1", 9), (9.2, 9.5, 9.6, 9.9, 10.2), "Shift mechanic", "Replace the shaft seal.", 6800, 12.5)
-    repair(find("R-4", 12), (12.4, 12.8, 13.0, 13.7, 14.0), "Instrumentation crew", "Adjust the breather valve.", 2600, 16.5)
-    repair(find("S-2", 17), (17.3, 17.7, 17.9, 18.2, 18.5), "Shift mechanic", "Tighten the flange joint.", 3900)
-    fp = find("F-5", 15)
-    change_status(db, fp, "Under Review", "Engineer", "", at(15.3))
-    change_status(db, fp, "False Positive", "Engineer", "Planned line purge, no leak.", at(15.6))
-    repair(find("F-5", 25), (25.5, 26.5, 27.0, 28.5, None), "Instrumentation crew", "Replace the valve gasket.", 2400)
-    change_status(db, find("T-3", 20), "Under Review", "Engineer", "Pipeline walkdown scheduled.", at(22))
+    crew, mech = "Instrumentation crew", "Shift mechanic"
+    work(find("09 19:00"), mech, "Tighten the flange joint.", 900, ["09 18:30", "09 18:50", "09 19:00", "09 19:15", "09 19:45"], "10 21:00")
+    work(find("10 03:00"), mech, "Replace the separator gasket.", 1100, ["10 02:30", "10 03:30", "10 04:00", "10 04:40", "10 05:55"], "11 07:00")
+    work(find("10 21:30"), crew, "Adjust the breather valve.", 1300, ["10 20:50", "10 21:10", "10 21:20", "10 21:40", "10 22:20"], "11 23:30")
+    for moment in ("11 03:10", "11 10:00"):
+        ev = find(moment)
+        change_status(db, ev, "Under Review", "Engineer", "", ts("11 16:30"))
+        change_status(db, ev, "False Positive", "Engineer", "No leak found on site.", ts("11 17:00"))
+    work(find("12 15:00"), mech, "Replace the wellhead packing.", 2100, ["12 14:50", "12 15:00", "12 15:05", "12 15:20", "12 16:00"], "13 17:00")
+    work(find("12 20:00"), crew, "Replace the thief hatch seal.", 1400, ["12 19:00", "12 19:30", "12 20:00", "12 21:00", "12 22:25"])
+    work(find("13 21:00"), mech, "Inspect and reseal the dump valve.", 1200, ["13 21:30", "13 22:30", "13 23:00"])
+    change_status(db, find("14 05:00"), "Under Review", "Engineer", "Wellhead inspection planned.", ts("14 08:00"))
 
 
 def seed(db: Session):
-    now = pd.Timestamp.now("UTC").tz_localize(None).floor("30min")
-    start = now - pd.Timedelta(days=30) + pd.Timedelta(hours=STEP_H)
-    created = start.to_pydatetime()
-    db.add(Company(id=1, name="Demo company", industry="Oil and gas", created_at=created))
+    site = dataset.SITE
+    start = dataset.recording()["time"].min().to_pydatetime()
+    db.add(Company(id=1, name=site["operator"], industry="Oil and gas test centre", created_at=start))
     db.flush()
-    db.add(Facility(id=1, company_id=1, name=FACILITY["name"], latitude=FACILITY["lat"],
-                    longitude=FACILITY["lon"], facility_type="Production field"))
+    db.add(Facility(id=1, company_id=1, name=site["name"], latitude=site["lat"], longitude=site["lon"], facility_type="Production pad"))
     db.flush()
-    for s in SPECS:
-        db.add(Equipment(facility_id=1, code=s.code, name=s.name, equipment_type=s.type, latitude=s.lat,
-                         longitude=s.lon, hazard=s.hazard, criticality=s.criticality,
-                         typical_repair_cost=s.repair_cost, kg_h_per_ppm=s.k))
+    for r in dataset.units().itertuples():
+        name, kind, hazard, criticality, cost = dataset.UNITS[r.code]
+        db.add(Equipment(facility_id=1, code=r.code, name=name, equipment_type=kind, latitude=r.lat, longitude=r.lon,
+                         hazard=hazard, criticality=criticality, typical_repair_cost=cost))
+    for r in dataset.sensors().itertuples():
+        db.add(Sensor(facility_id=1, name=r.name, latitude=r.lat, longitude=r.lon, height=r.height))
     db.add_all(Setting(key=k, value=v) for k, v in DEFAULTS.items())
     db.flush()
-    store(db, dataset(start, 30, DEMO_LEAKS, seed=7), "synthetic")
+    d = dataset.recording()
+    store(db, d[d["time"] < dataset.OPENS_AT], "recorded")
     run_detection(db)
-    _seed_history(db, created)
+    _seed_history(db)
     db.commit()
 
 
-def init_db():
-    Base.metadata.create_all(engine)
-    with LOCK, SessionLocal() as db:
-        if not db.scalar(select(func.count()).select_from(SensorReading)):
-            seed(db)
-
-
 def reset(db: Session):
-    db.rollback()
+    """Restores the demo in one transaction, so other visitors never see an empty site."""
+    global _signal
+    db.execute(update(LeakEvent).values(repeat_of_id=None))
     for table in reversed(Base.metadata.sorted_tables):
-        db.execute(delete(table))
-    db.flush()
+        db.execute(table.delete())
     db.expunge_all()
+    _signal = None
     seed(db)
+
+
+def rebuild():
+    """Drops everything and loads the original demo data."""
+    global _signal
+    _signal = None
+    raw = engine.raw_connection()
+    try:  # tables left by an older version may reference each other in any order
+        raw.execute("PRAGMA foreign_keys=OFF")
+        names = raw.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
+        for (name,) in names:
+            raw.execute(f'DROP TABLE "{name}"')
+        raw.commit()
+        raw.execute("PRAGMA foreign_keys=ON")
+    finally:
+        raw.close()
+    Base.metadata.create_all(engine)
+    with SessionLocal() as db:
+        seed(db)
+    with engine.begin() as c:
+        c.exec_driver_sql(f"PRAGMA user_version = {SEED_VERSION}")
+
+
+def init_db():
+    with LOCK:
+        with engine.connect() as c:
+            version = c.exec_driver_sql("PRAGMA user_version").scalar()
+        if version != SEED_VERSION:
+            rebuild()

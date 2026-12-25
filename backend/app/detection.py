@@ -1,120 +1,153 @@
-"""Anomaly detection: threshold rules plus Isolation Forest."""
+"""Leak detection on a network of methane sensors: threshold rules, Isolation Forest, wind-based attribution."""
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest
 
-GAP_H = 3.0  # anomalies up to 3 h apart belong to one event
-MIN_POINTS = 3  # isolated sensor spikes do not become events
-LEVEL_Z = 6.0
-JUMP_Z = 8.0
-FEATURES = ["z_ppm", "z_roll", "z_jump", "z_press", "z_flow"]
+from .plume import response
+
+STEP_H = 5 / 60
+GAP_H = 1.0  # the wind can carry gas past every sensor for a while, so short gaps do not end an event
+MIN_POINTS = 6  # half an hour of signal; isolated spikes do not become events
+LEVEL_PPM = 0.5
+JUMP_PPM = 1.0
+VISIBLE = 0.05  # ppm per kg/h: below this the wind does not bring gas from the unit to any sensor
+FEATURES = ["excess", "second", "roll", "jump", "wind_speed"]
 
 
-def robust_baseline(values: np.ndarray) -> tuple[float, float]:
-    """Median and σ with iterative clipping of high outliers, so a leak does not shift the baseline."""
-    x = values
-    for _ in range(8):
-        med = np.median(x)
-        sigma = max(1.4826 * np.median(np.abs(x - med)), 1e-6)
-        kept = x[x <= med + 3.5 * sigma]
-        if len(kept) == len(x):
-            break
-        x = kept
-    return float(med), float(max(sigma, 0.03 * abs(med), 0.05))
+@dataclass
+class Signal:
+    """Site-level series plus everything needed to attribute events."""
+    table: pd.DataFrame  # index: time
+    excess: np.ndarray  # (time, sensor), ppm above background
+    response: np.ndarray  # (time, unit, sensor), ppm per kg/h
+    units: list[str]
 
 
-def detect(df: pd.DataFrame) -> pd.DataFrame:
-    """Input: code, recorded_at, readings. Adds features and flags, sorted by unit and time."""
-    out = []
-    for _, g in df.sort_values(["code", "recorded_at"]).groupby("code", sort=False):
-        g = g.copy()
-        base, sigma = robust_baseline(g["methane_concentration"].to_numpy())
-        g["base"], g["sigma"] = base, sigma
-        g["z_ppm"] = (g["methane_concentration"] - base) / sigma
-        g["z_roll"] = g["z_ppm"].rolling(6, min_periods=1).median()
-        g["z_jump"] = g["z_ppm"].diff(2).fillna(0)
-        for src, dst in (("pressure", "z_press"), ("gas_flow", "z_flow")):
-            med = g[src].median()
-            mad = 1.4826 * (g[src] - med).abs().median()
-            g[dst] = (g[src] - med) / max(mad, 0.002 * abs(med), 1e-6)
-        out.append(g)
-    d = pd.concat(out, ignore_index=True)
+def build(readings: pd.DataFrame, sensors: pd.DataFrame, units: pd.DataFrame) -> Signal:
+    """readings: time, sensor, methane, wind_speed, wind_direction."""
+    ppm = readings.pivot_table(index="time", columns="sensor", values="methane").reindex(columns=sensors["name"])
+    ppm = ppm.resample("5min").mean()
+    # Each sensor has its own slowly drifting background: a low daily quantile.
+    background = ppm.rolling(288, center=True, min_periods=36).quantile(0.25)
+    excess = (ppm - background).clip(lower=0)
 
-    d["r_level"] = d["z_ppm"] > LEVEL_Z
-    d["r_jump"] = (d["z_jump"] > JUMP_Z) & (d["z_ppm"] > LEVEL_Z)
-    d["r_press"] = (d["z_press"] < -2.5) & (d["z_ppm"] > 3)
-    d["rule_flag"] = d["r_level"] | d["r_jump"] | d["r_press"]
+    w = readings.dropna(subset=["wind_speed", "wind_direction"])
+    a = np.radians(w["wind_direction"])
+    wind = pd.DataFrame({"time": w["time"], "u": -w["wind_speed"] * np.sin(a), "v": -w["wind_speed"] * np.cos(a)})
+    wind = wind.groupby("time").median().reindex(ppm.index).interpolate(limit_direction="both").fillna(0)
 
-    x = np.clip(d[FEATURES].to_numpy(), -50, 50)
-    model = IsolationForest(n_estimators=100, max_samples=256, contamination="auto", random_state=42)
-    d["if_flag"] = model.fit(x).score_samples(x) < -0.55
-    # The forest reacts to anything unusual, so without a rule hit we also require elevated methane.
-    d["is_anomaly"] = d["rule_flag"] | (d["if_flag"] & (d["z_ppm"] > 3) & (d["z_roll"] > 2))
-    return d
+    e = excess.fillna(0).to_numpy()
+    ranked = np.sort(e, axis=1)
+    t = pd.DataFrame({"excess": ranked[:, -1], "second": ranked[:, -2], "sensor": np.asarray(excess.columns)[e.argmax(axis=1)],
+                      "readings": ppm.notna().sum(axis=1), "wind_speed": np.hypot(wind["u"], wind["v"])}, index=ppm.index)
+    t["roll"] = t["excess"].rolling(6, min_periods=1).median()
+    t["jump"] = t["excess"].diff(2).fillna(0)
+    return Signal(t, e, response(units, sensors, wind["u"].to_numpy(), wind["v"].to_numpy()), list(units["code"]))
+
+
+def detect(s: Signal) -> Signal:
+    t = s.table
+    t["r_level"] = t["excess"] > LEVEL_PPM
+    t["r_jump"] = (t["jump"] > JUMP_PPM) & t["r_level"]
+    t["rule_flag"] = t["r_level"]
+    x = np.log1p(t[FEATURES].clip(lower=0).to_numpy())
+    model = IsolationForest(n_estimators=100, max_samples=256, random_state=42).fit(x)
+    t["if_flag"] = model.score_samples(x) < -0.5
+    # The forest reacts to anything unusual, including wind, so elevated methane is still required.
+    t["is_anomaly"] = t["rule_flag"] | (t["if_flag"] & (t["excess"] > LEVEL_PPM / 2))
+    return s
 
 
 @dataclass
 class Segment:
-    code: str
     start: pd.Timestamp
     end: pd.Timestamp
-    rows: pd.DataFrame
+    mask: np.ndarray  # steps between start and end
+    unit: str = ""
+    rate: float = 0.0
+    fit: float = 0.0  # correlation between measured and modelled readings
+    runner_up: float = 0.0
 
 
-def segments(d: pd.DataFrame, splits: dict[str, list] | None = None) -> list[Segment]:
-    """Merges anomalous points into events. splits: repair completion times per unit."""
-    result = []
-    for code, g in d[d["is_anomaly"]].groupby("code", sort=False):
-        t = g["recorded_at"]
-        cut = t.diff() > pd.Timedelta(hours=GAP_H)
-        for s in (splits or {}).get(code, []):
-            cut |= (t > s) & (t.shift() <= s)
-        for _, seg in g.groupby(cut.cumsum()):
-            if len(seg) >= MIN_POINTS:
-                result.append(Segment(code, seg["recorded_at"].iloc[0], seg["recorded_at"].iloc[-1], seg))
-    return result
+def segments(t: pd.DataFrame, splits: list | None = None) -> list[Segment]:
+    """splits: repair completion times. Gas seen after a repair starts a new event."""
+    hits = t.index[t["is_anomaly"].astype(bool)]
+    if not len(hits):
+        return []
+    cut = np.diff(hits) > np.timedelta64(int(GAP_H * 60), "m")
+    for s in splits or []:
+        cut |= np.asarray((hits[:-1] <= s) & (hits[1:] > s))
+    breaks = np.flatnonzero(cut) + 1
+    return [Segment(h[0], h[-1], np.asarray((t.index >= h[0]) & (t.index <= h[-1])))
+            for h in np.split(hits, breaks) if len(h) >= MIN_POINTS]
 
 
-def confidence(rows: pd.DataFrame, duration_h: float) -> float:
+def attribute(s: Signal, seg: Segment) -> Segment:
+    """Picks the unit whose modelled plume matches the sensors best and scales it to get the rate."""
+    e = s.excess[seg.mask]
+    fits, rates = [], []
+    for i in range(len(s.units)):
+        p = s.response[seg.mask, i]
+        ok = p.std() > 0 and e.std() > 0
+        fits.append(float(np.corrcoef(p.ravel(), e.ravel())[0, 1]) if ok else -1.0)
+        rates.append(float((p * e).sum() / max((p * p).sum(), 1e-12)))
+    order = np.argsort(fits)[::-1]
+    seg.unit, seg.fit, seg.rate = s.units[order[0]], max(fits[order[0]], 0.0), rates[order[0]]
+    seg.runner_up = max(fits[order[1]], 0.0) if len(order) > 1 else 0.0
+    return seg
+
+
+def find_events(s: Signal, splits: list | None = None) -> list[Segment]:
+    return [attribute(s, g) for g in segments(s.table, splits)]
+
+
+def visible(s: Signal, unit: str) -> np.ndarray:
+    """Steps when the wind would carry gas from the unit to at least one sensor."""
+    return s.response[:, s.units.index(unit)].max(axis=1) > VISIBLE
+
+
+def confidence(rows: pd.DataFrame, seg: Segment) -> float:
     """Expert scale of agreement between methods, not a calibrated probability."""
-    c = (0.35 + 0.25 * rows["rule_flag"].mean() + 0.20 * rows["if_flag"].mean()
-         + 0.10 * min(1.0, rows["r_press"].mean() * 2) + 0.10 * min(1.0, duration_h / 12))
+    hours = len(rows) * STEP_H
+    c = 0.25 + 0.2 * rows["rule_flag"].mean() + 0.15 * rows["if_flag"].mean() + 0.3 * seg.fit + 0.1 * min(1, hours / 4)
     return round(float(min(c, 0.97)), 2)
 
 
-def explain(rows: pd.DataFrame, base: float) -> str:
-    mean = rows["methane_concentration"].mean()
-    reasons = [f"Average concentration is {mean:.0f} ppm, {mean / base:.1f} times the {base:.0f} ppm baseline"]
-    if rows["r_level"].any():
-        reasons.append(f"the {LEVEL_Z:.0f}σ threshold was exceeded in {rows['r_level'].mean():.0%} of readings")
+def explain(rows: pd.DataFrame, seg: Segment, unit_name: str) -> str:
+    text = [f"Methane rose up to {rows['excess'].max():.1f} ppm above background, strongest at sensor "
+            f"{rows.loc[rows['excess'].idxmax(), 'sensor']}",
+            f"the {LEVEL_PPM} ppm limit was exceeded in {rows['r_level'].mean():.0%} of readings"]
     if rows["r_jump"].any():
-        reasons.append("sharp rise within 1 hour")
-    if rows["r_press"].mean() > 0.2:
-        reasons.append("pressure dropped at the same time")
+        text.append("there was a sharp rise within 10 minutes")
     if rows["if_flag"].any():
-        reasons.append(f"Isolation Forest flagged {rows['if_flag'].mean():.0%} of readings")
-    return "; ".join(reasons) + "."
+        text.append(f"Isolation Forest flagged {rows['if_flag'].mean():.0%} of readings")
+    sure = "clearly" if seg.fit - seg.runner_up > 0.15 else "slightly"
+    return "; ".join(text) + f". Wind and sensor positions point to {unit_name}, which fits {sure} better than the other units."
 
 
-def _prf(tp: int, fp: int, fn: int) -> dict:
+def prf(tp: int, fp: int, fn: int) -> dict:
     p = tp / (tp + fp) if tp + fp else 0.0
     r = tp / (tp + fn) if tp + fn else 0.0
-    return {"precision": p, "recall": r, "f1": 2 * p * r / (p + r) if p + r else 0.0,
-            "tp": tp, "fp": fp, "fn": fn}
+    return {"precision": p, "recall": r, "f1": 2 * p * r / (p + r) if p + r else 0.0, "tp": tp, "fp": fp, "fn": fn}
 
 
-def point_metrics(d: pd.DataFrame, flag: str) -> dict:
-    y, p = d["true_rate"] > 0, d[flag].astype(bool)
-    return _prf(int((y & p).sum()), int((~y & p).sum()), int((y & ~p).sum()))
+def truth_mask(index: pd.DatetimeIndex, releases: pd.DataFrame) -> np.ndarray:
+    on = np.zeros(len(index), bool)
+    for r in releases.itertuples():
+        on |= np.asarray((index + pd.Timedelta(minutes=5) > r.start) & (index < r.end))
+    return on
 
 
-def event_metrics(d: pd.DataFrame) -> dict:
-    """An event counts as a hit if it overlaps a labelled leak in time."""
-    truth = segments(d.assign(is_anomaly=d["true_rate"] > 0))
-    found = segments(d)
-    hit = lambda a, b: a.code == b.code and a.start <= b.end and b.start <= a.end
-    tp = sum(any(hit(t, f) for f in found) for t in truth)
-    fp = sum(not any(hit(t, f) for t in truth) for f in found)
-    return _prf(tp, fp, len(truth) - tp)
+def point_metrics(flag, truth) -> dict:
+    f, y = np.asarray(flag, bool), np.asarray(truth, bool)
+    return prf(int((f & y).sum()), int((f & ~y).sum()), int((~f & y).sum()))
+
+
+def event_metrics(found: list, releases: pd.DataFrame) -> dict:
+    """An event is a hit if it overlaps a metered release in time."""
+    hit = lambda f, r: f.start < r.end and f.end > r.start
+    rel = list(releases.itertuples())
+    tp = sum(any(hit(f, r) for f in found) for r in rel)
+    return prf(tp, sum(not any(hit(f, r) for r in rel) for f in found), len(rel) - tp)

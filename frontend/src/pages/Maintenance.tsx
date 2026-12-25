@@ -10,17 +10,17 @@ export default function Maintenance() {
   const isOpen = (t: Task) => !t.completed_date && t.status !== 'False Positive'
   const rows = data.filter(t => isOpen(t) === open)
   return (
-    <Page title="Repairs" note="Create tasks on the event page. Statuses and full history live there too." actions={<Link className="btn btn-primary" to="/events">Choose an event</Link>}>
+    <Page title="Repairs" note="To plan a new repair, open an alert and confirm the leak.">
       <Panel>
-        <div className="mb-4 flex gap-2" role="group" aria-label="Task state">
-          {[true, false].map(v => <button key={String(v)} aria-pressed={open === v} className={`btn ${open === v ? 'bg-raised' : 'text-muted hover:text-ink'}`} onClick={() => setOpen(v)}>{v ? 'Open' : 'Closed'} {data.filter(t => isOpen(t) === v).length}</button>)}
+        <div className="mb-4 flex flex-wrap gap-2" role="group" aria-label="Show tasks">
+          {[true, false].map(v => <button key={String(v)} aria-pressed={open === v} className={`btn ${open === v ? 'btn-primary' : 'btn-plain'}`} onClick={() => setOpen(v)}>{v ? 'To do' : 'Finished'} ({data.filter(t => isOpen(t) === v).length})</button>)}
         </div>
-        <Table head={['Unit and work', 'Priority', 'Status', 'Assignee', open ? 'Due' : 'Completed', ['Estimate', 'num']]} empty={!rows.length && (open ? 'No open tasks.' : 'No closed tasks.')}>
+        <Table name="Repair tasks" head={['Task', 'Priority', 'Status', 'Who', open ? 'Due' : 'Finished', ['Cost', 'num']]} empty={!rows.length && (open ? 'No repairs are waiting.' : 'No finished repairs yet.')}>
           {rows.map(t => (
-            <tr key={t.id} className="hover:bg-raised">
-              <td className="min-w-56"><Link className="link" to={`/events/${t.event_id}`}>#{t.event_id}, {t.equipment}</Link><span className="block text-muted">{t.description}</span></td>
+            <tr key={t.id} className="hover:bg-bg">
+              <td className="min-w-56"><Link className="link" to={`/events/${t.event_id}`}>{t.equipment}, alert #{t.event_id}</Link><span className="block text-muted">{t.description}</span></td>
               <td><PriorityTag p={t.priority} score={t.priority_score} /></td><td><StatusTag s={t.status} /></td><td>{t.assigned_to}</td>
-              <td className="whitespace-nowrap">{date(t.completed_date ?? t.planned_date)}{t.overdue && <span className="block text-serious">overdue</span>}</td>
+              <td className="whitespace-nowrap">{date(t.completed_date ?? t.planned_date)}{t.overdue && <span className="block font-medium text-critical">Overdue</span>}</td>
               <td className="num">{money(t.repair_cost)}</td>
             </tr>
           ))}

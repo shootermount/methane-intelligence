@@ -20,14 +20,13 @@ from .db import ROOT
 pdfmetrics.registerFont(TTFont("DejaVu", str(ROOT / "assets/fonts/DejaVuSans.ttf")))
 pdfmetrics.registerFont(TTFont("DejaVu-Bold", str(ROOT / "assets/fonts/DejaVuSans-Bold.ttf")))
 
-NOTICE = ("All readings are synthetic. Money amounts are scenario estimates, not actual losses. "
-          "This report has no legal force.")
-PRIORITY = {"Critical": "Critical", "High": "High", "Medium": "Medium", "Low": "Low"}
-SOURCE = {"synthetic": "Synthetic sensors", "csv": "CSV upload"}
+NOTICE = ("Sensor readings are real records from the METEC test site (May 2022), where gas was released on purpose. "
+          "Repairs, costs and money amounts are demo assumptions. This report has no legal force.")
+SOURCE = {"recorded": "METEC sensors", "csv": "CSV upload"}
 
 
 def money(x):
-    return "no data" if x is None else f"${x:,.0f}"
+    return "no data" if x is None else f"${x:,.2f}" if 0 < abs(x) < 10 else f"${x:,.0f}"
 
 
 def dt(x):
@@ -54,21 +53,21 @@ def summary_rows(r):
     s, st = r["summary"], r["settings"]
     return [
         ("Events detected", s["events"]), ("Leaks confirmed", s["confirmed"]),
-        ("False positives", s["false_positive"]), ("Repairs completed", s["repaired"]),
+        ("False alarms", s["false_positive"]), ("Repairs completed", s["repaired"]),
         ("Verified", s["verified"]),
         ("Estimated loss, base case", money(s["loss"])),
-        ("Estimate range", f"{money(s['loss_min'])} – {money(s['loss_max'])}"),
+        ("Loss range", f"{money(s['loss_min'])} – {money(s['loss_max'])}"),
         ("Cost of completed repairs", money(s["repair_cost"])),
         (f"Prevented loss, {st['forecast_days']:.0f}-day forecast", money(s["savings"])),
         ("Assumed gas price", f"${st['price_per_m3']:.2f} per m³"),
-        ("Methane fraction", f"{st['methane_fraction']:.0%}"), ("Emission rate uncertainty", f"±{st['uncertainty']:.0%}"),
+        ("Methane fraction", f"{st['methane_fraction']:.0%}"), ("Emission rate uncertainty", f"from ÷{st['uncertainty']:g} to ×{st['uncertainty']:g}"),
     ]
 
 
 EVENT_HEAD = ["#", "Unit", "Coordinates", "Detected", "Source", "kg/h", "Hours", "Confidence",
               "Loss min", "Loss base", "Loss max", "Priority", "Score", "Status"]
 TASK_HEAD = ["Event", "Unit", "Assignee", "Description", "Due", "Completed", "Cost", "Status"]
-RESULT_HEAD = ["Event", "Unit", "Repair date", "Before, ppm", "After, ppm", "Before, kg/h", "After, kg/h",
+RESULT_HEAD = ["Event", "Unit", "Repair date", "Before, kg/h", "After, kg/h",
                "Readings after", "Gas saved, m³ (forecast)", "Savings (forecast)", "Outcome"]
 
 
@@ -98,23 +97,23 @@ def xlsx(r) -> bytes:
     wb.remove(wb.active)
     sheet("Summary", ["Metric", "Value"], [list(x) for x in summary_rows(r)], [52, 28])
     ws = sheet("Events", EVENT_HEAD + ["Reason"], [[
-        e.id, e.equipment.name, f"{e.equipment.latitude:.4f}, {e.equipment.longitude:.4f}", e.detected_at,
-        SOURCE[e.detection_source], round(e.estimated_emission_rate, 1), e.duration_h, e.confidence_level,
-        round(e.loss_min), round(e.financial_loss), round(e.loss_max), PRIORITY[e.priority], e.priority_score,
+        e.id, e.equipment.name, f"{e.equipment.latitude:.5f}, {e.equipment.longitude:.5f}", e.detected_at,
+        SOURCE[e.detection_source], round(e.estimated_emission_rate, 2), round(e.duration_h, 2), e.confidence_level,
+        round(e.loss_min, 2), round(e.financial_loss, 2), round(e.loss_max, 2), e.priority, e.priority_score,
         sv.STATUSES[e.status], e.reason] for e in r["events"]], [6, 30, 18, 17, 24, 9, 9, 12, 12, 14, 12, 13, 8, 22, 90])
     ws.auto_filter.ref = f"A2:{get_column_letter(ws.max_column)}{ws.max_row}"
     for row in ws.iter_rows(min_row=3, min_col=8, max_col=11):
         row[0].number_format = "0%"
         for c in row[1:]:
-            c.number_format = '"$"#,##0'
+            c.number_format = '"$"#,##0.00'
     sheet("Repairs", TASK_HEAD, [[t["event_id"], t["equipment"], t["assigned_to"], t["description"], t["planned_date"],
                                 t["completed_date"], t["repair_cost"], sv.STATUSES[t["status"]]] for t in r["tasks"]],
           [10, 30, 24, 50, 17, 17, 12, 22])
     n = lambda x, d=1: None if x is None else round(x, d)
     sheet("Before and after", RESULT_HEAD, [[
-        e.id, e.equipment.name, c["repaired_at"], n(c["ppm_before"]), n(c["ppm_after"]), n(c["rate_before"]),
-        n(c["rate_after"]), c["readings_after"], n(c["saved_m3_forecast"], 0), n(c["savings_forecast"], 0),
-        sv.STATUSES[e.status]] for e, c in r["repairs"]], [10, 30, 17, 11, 12, 11, 12, 12, 20, 18, 22])
+        e.id, e.equipment.name, c["repaired_at"], n(c["rate_before"], 2),
+        n(c["rate_after"], 2), c["readings_after"], n(c["saved_m3_forecast"], 0), n(c["savings_forecast"], 0),
+        sv.STATUSES[e.status]] for e, c in r["repairs"]], [10, 30, 17, 12, 12, 12, 20, 18, 22])
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -146,10 +145,10 @@ def pdf(r) -> bytes:
              Paragraph("Detected events", h2)]
     if r["events"]:
         story.append(table(["#", "Unit", "Detected", "Source", "kg/h", "Hours", "Conf.", "Loss: min / base / max", "Priority", "Status"],
-            [[e.id, e.equipment.name, dt(e.detected_at), SOURCE[e.detection_source], f"{e.estimated_emission_rate:.1f}",
-              f"{e.duration_h:.0f}", f"{e.confidence_level:.0%}",
+            [[e.id, e.equipment.name, dt(e.detected_at), SOURCE[e.detection_source], f"{e.estimated_emission_rate:.2f}",
+              f"{e.duration_h:.1f}", f"{e.confidence_level:.0%}",
               f"{money(e.loss_min)} / {money(e.financial_loss)} / {money(e.loss_max)}",
-              f"{PRIORITY[e.priority]} ({e.priority_score:.0f})", sv.STATUSES[e.status]] for e in r["events"]],
+              f"{e.priority} ({e.priority_score:.0f})", sv.STATUSES[e.status]] for e in r["events"]],
             [9, 44, 28, 32, 14, 13, 14, 48, 32, 34]))
         story.append(Paragraph("Analysis results", h2))
         story += [p(f"#{e.id}, {e.equipment.name}. {e.reason}", body) for e in r["events"]]
@@ -161,15 +160,15 @@ def pdf(r) -> bytes:
           sv.STATUSES[t["status"]]] for t in r["tasks"]], [16, 46, 36, 76, 28, 24, 40])
         if r["tasks"] else p("No repair tasks.", body))
     story.append(Paragraph("Before and after repair", h2))
-    f1 = lambda x: "no data" if x is None else f"{x:.1f}"
-    story.append(table(["#", "Unit", "Repair date", "Before, ppm", "After, ppm", "Before, kg/h", "After, kg/h", "Savings, forecast", "Outcome"],
-        [[e.id, e.equipment.name, dt(c["repaired_at"]), f1(c["ppm_before"]), f1(c["ppm_after"]), f1(c["rate_before"]),
+    f1 = lambda x: "no data" if x is None else f"{x:.2f}"
+    story.append(table(["#", "Unit", "Repair date", "Before, kg/h", "After, kg/h", "Savings, forecast", "Outcome"],
+        [[e.id, e.equipment.name, dt(c["repaired_at"]), f1(c["rate_before"]),
           f1(c["rate_after"]), money(c["savings_forecast"]), sv.STATUSES[e.status]] for e, c in r["repairs"]],
-        [16, 50, 30, 22, 24, 22, 26, 34, 42]) if r["repairs"] else p("No completed repairs.", body))
+        [16, 60, 34, 30, 30, 46, 50]) if r["repairs"] else p("No completed repairs.", body))
 
     def footer(canvas, doc):
         canvas.setFont("DejaVu", 7)
-        canvas.drawString(14 * mm, 8 * mm, "Synthetic data, amounts are estimates")
+        canvas.drawString(14 * mm, 8 * mm, "Recorded test-site data, amounts are estimates")
         canvas.drawRightString(landscape(A4)[0] - 14 * mm, 8 * mm, f"Page {doc.page}")
 
     buf = io.BytesIO()

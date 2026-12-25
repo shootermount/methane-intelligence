@@ -1,0 +1,164 @@
+{
+  "period": "9 to 15 May 2022",
+  "sensors": 8,
+  "readings": 16056,
+  "releases": 17,
+  "methods": {
+    "rules": {
+      "precision": 0.848,
+      "recall": 0.7253176930596286,
+      "f1": 0.7818756585879872,
+      "tp": 742,
+      "fp": 133,
+      "fn": 281
+    },
+    "isolation_forest": {
+      "precision": 0.8342696629213483,
+      "recall": 0.2903225806451613,
+      "f1": 0.43074691805656273,
+      "tp": 297,
+      "fp": 59,
+      "fn": 726
+    },
+    "combined": {
+      "precision": 0.8479001135073779,
+      "recall": 0.7302052785923754,
+      "f1": 0.7846638655462184,
+      "tp": 747,
+      "fp": 134,
+      "fn": 276
+    }
+  },
+  "events": {
+    "precision": 0.8947368421052632,
+    "recall": 1.0,
+    "f1": 0.9444444444444444,
+    "tp": 17,
+    "fp": 2,
+    "fn": 0
+  },
+  "items": [
+    {
+      "start": "2022-05-09T02:18:02",
+      "unit": "East separator",
+      "true_rate": 0.655,
+      "found_unit": "East wellhead",
+      "estimated_rate": 0.27
+    },
+    {
+      "start": "2022-05-09T17:49:55",
+      "unit": "West separator",
+      "true_rate": 1.978,
+      "found_unit": "West separator",
+      "estimated_rate": 1.38
+    },
+    {
+      "start": "2022-05-09T21:49:57",
+      "unit": "East separator",
+      "true_rate": 0.675,
+      "found_unit": "East separator",
+      "estimated_rate": 3.17
+    },
+    {
+      "start": "2022-05-10T13:20:00",
+      "unit": "West wellhead",
+      "true_rate": 2.728,
+      "found_unit": "West wellhead",
+      "estimated_rate": 19.94
+    },
+    {
+      "start": "2022-05-10T20:28:39",
+      "unit": "Storage tanks",
+      "true_rate": 3.191,
+      "found_unit": "Storage tanks",
+      "estimated_rate": 8.8
+    },
+    {
+      "start": "2022-05-11T18:31:08",
+      "unit": "West wellhead",
+      "true_rate": 2.114,
+      "found_unit": "West wellhead",
+      "estimated_rate": 4.74
+    },
+    {
+      "start": "2022-05-12T01:01:25",
+      "unit": "East wellhead",
+      "true_rate": 0.538,
+      "found_unit": "East wellhead",
+      "estimated_rate": 0.63
+    },
+    {
+      "start": "2022-05-12T12:01:27",
+      "unit": "West wellhead",
+      "true_rate": 3.711,
+      "found_unit": "West wellhead",
+      "estimated_rate": 2.3
+    },
+    {
+      "start": "2022-05-12T18:01:31",
+      "unit": "Storage tanks",
+      "true_rate": 4.602,
+      "found_unit": "Storage tanks",
+      "estimated_rate": 11.23
+    },
+    {
+      "start": "2022-05-13T01:31:32",
+      "unit": "East separator",
+      "true_rate": 0.708,
+      "found_unit": "East separator",
+      "estimated_rate": 0.73
+    },
+    {
+      "start": "2022-05-13T12:01:35",
+      "unit": "Storage tanks",
+      "true_rate": 3.135,
+      "found_unit": "Storage tanks",
+      "estimated_rate": 1.14
+    },
+    {
+      "start": "2022-05-13T20:01:39",
+      "unit": "West wellhead",
+      "true_rate": 4.41,
+      "found_unit": "West separator",
+      "estimated_rate": 1.56
+    },
+    {
+      "start": "2022-05-14T02:31:43",
+      "unit": "East wellhead",
+      "true_rate": 0.568,
+      "found_unit": "East wellhead",
+      "estimated_rate": 1.43
+    },
+    {
+      "start": "2022-05-14T13:50:31",
+      "unit": "Storage tanks",
+      "true_rate": 6.11,
+      "found_unit": "Storage tanks",
+      "estimated_rate": 4.23
+    },
+    {
+      "start": "2022-05-14T18:50:34",
+      "unit": "West separator",
+      "true_rate": 5.312,
+      "found_unit": "West separator",
+      "estimated_rate": 3.93
+    },
+    {
+      "start": "2022-05-15T02:50:39",
+      "unit": "East wellhead",
+      "true_rate": 0.949,
+      "found_unit": "East wellhead",
+      "estimated_rate": 2.5
+    },
+    {
+      "start": "2022-05-15T16:52:26",
+      "unit": "West separator",
+      "true_rate": 4.401,
+      "found_unit": "West separator",
+      "estimated_rate": 10.12
+    }
+  ],
+  "right_unit": 15,
+  "median_ratio": 1.17,
+  "within_factor_3": 15
+}

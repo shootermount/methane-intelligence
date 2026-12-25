@@ -20,12 +20,12 @@ LABELS = {
     "cheap_repair": "Low repair cost",
 }
 # Values at which a factor gets full points (demo assumptions).
-RATE_FULL = 100.0  # kg/h
-LOSS_FULL = 5000.0  # $
-PEAK_FULL = 500.0  # ppm at the sensor
-DURATION_FULL = 72.0  # h
+RATE_FULL = 5.0  # kg/h
+LOSS_FULL = 1000.0  # $ over the forecast horizon
+PEAK_FULL = 10.0  # ppm above background at the sensor
+DURATION_FULL = 8.0  # h
 REPEAT_FULL = 2  # previous events on the unit
-COST_ZERO = 20000.0  # $, a repair this expensive gets no points
+COST_ZERO = 5000.0  # $, a repair this expensive gets no points
 
 
 @dataclass(frozen=True)
@@ -58,12 +58,12 @@ def score(p: PriorityInput) -> tuple[float, str, list[dict]]:
     """Returns the score, the level and each factor's contribution."""
     parts = {
         "volume": (p.rate_kg_h / RATE_FULL, f"{p.rate_kg_h:.1f} kg/h"),
-        "loss": (p.loss / LOSS_FULL, f"${p.loss:,.0f}"),
+        "loss": (p.loss / LOSS_FULL, f"${p.loss:,.0f} if not fixed"),
         "hazard": (
             0.5 * _clamp(p.hazard) + 0.5 * _clamp(p.peak_ppm / PEAK_FULL),
-            f"class {p.hazard:.1f}, peak {p.peak_ppm:.0f} ppm",
+            f"class {p.hazard:.1f}, peak {p.peak_ppm:.1f} ppm",
         ),
-        "duration": (p.duration_h / DURATION_FULL, f"{p.duration_h:.0f} h"),
+        "duration": (p.duration_h / DURATION_FULL, f"{p.duration_h:.1f} h"),
         "criticality": (p.criticality, f"{p.criticality:.1f} of 1"),
         "repeat": (p.previous_events / REPEAT_FULL, f"previous events: {p.previous_events}"),
         "cheap_repair": (

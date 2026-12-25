@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 MIN_READINGS = 24
 MIN_SPAN_H = 24.0
-MIN_REDUCTION = 0.8  # excess over baseline must drop by at least 80%
+MIN_REDUCTION = 0.8  # the estimated rate must drop by at least 80%
 
 
 @dataclass(frozen=True)
@@ -24,7 +24,7 @@ def evaluate(
             "readings",
             "Enough readings after repair",
             enough,
-            f"{readings_after} readings (min {MIN_READINGS}) over {span_h:.0f} h (min {MIN_SPAN_H:.0f})",
+            f"{readings_after} useful readings (min {MIN_READINGS}) over {span_h:.0f} h (min {MIN_SPAN_H:.0f})",
         ),
         Check(
             "repeat",
@@ -36,7 +36,7 @@ def evaluate(
         ),
         Check(
             "reduction",
-            f"Excess over baseline down by {MIN_REDUCTION:.0%} or more",
+            f"Leak rate down by {MIN_REDUCTION:.0%} or more",
             enough and reduction is not None and reduction >= MIN_REDUCTION,
             "no data" if reduction is None else f"down {reduction:.0%}",
         ),

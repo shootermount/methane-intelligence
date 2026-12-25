@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { download } from '../api'
-import { Field, Loading, Page, Panel, useApp, useData } from '../ui'
+import { DayField, Loading, Page, Panel, useApp, useData } from '../ui'
 
 export default function Reports() {
   const { notify } = useApp()
@@ -16,19 +16,21 @@ export default function Reports() {
   }
   const wrong = !!from && !!to && from > to
   return (
-    <Page title="Reports" note="Includes events, analysis results, loss estimates, repair work and before/after comparison.">
-      <Panel>
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 lg:items-end">
-          <Field label="From"><input type="date" className="field" value={from} onChange={e => setFrom(e.target.value)} /></Field>
-          <Field label="To"><input type="date" className="field" value={to} onChange={e => setTo(e.target.value)} /></Field>
+    <Page title="Reports" note="Download alerts, cost estimates, repairs and before/after results in one file.">
+      <Panel title="Choose the days">
+        <div className="grid gap-4 sm:grid-cols-2">
+          <DayField label="From" any="First day" value={from} onChange={setFrom} error={wrong ? 'The first day is after the last day.' : undefined} />
+          <DayField label="To" any="Last day" value={to} onChange={setTo} />
+        </div>
+        <p className="mt-3 text-muted">An alert is included in full if any part of it falls on these days.</p>
+        <div className="mt-5 flex flex-wrap gap-3">
           <button className="btn btn-primary" disabled={!!busy || wrong} onClick={() => get('pdf')}>{busy === 'pdf' ? 'Preparing…' : 'Download PDF'}</button>
           <button className="btn btn-plain" disabled={!!busy || wrong} onClick={() => get('xlsx')}>{busy === 'xlsx' ? 'Preparing…' : 'Download Excel'}</button>
         </div>
-        <p className={`mt-3 text-sm ${wrong ? 'text-serious' : 'text-muted'}`}>{wrong ? 'The start date is after the end date.' : 'Without dates the report covers all data. Each event counts in full even if it started earlier.'}</p>
       </Panel>
       {!data ? <Loading error={error} retry={reload} /> : (
-        <Panel title="What the summary includes">
-          <dl>{data.rows.map(r => <div key={r.label} className="flex justify-between gap-4 border-b border-line/60 py-2.5 last:border-0"><dt className="text-muted">{r.label}</dt><dd className="text-right font-medium">{r.value}</dd></div>)}</dl>
+        <Panel title="Report summary">
+          <dl>{data.rows.map(r => <div key={r.label} className="flex justify-between gap-4 border-b border-line py-3 last:border-0"><dt>{r.label}</dt><dd className="text-right font-semibold">{r.value}</dd></div>)}</dl>
         </Panel>
       )}
     </Page>

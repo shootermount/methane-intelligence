@@ -26,6 +26,7 @@ class Facility(Base):
 
 
 class Equipment(Base):
+    """A unit that can leak."""
     __tablename__ = "equipment"
     id: Mapped[int] = mapped_column(primary_key=True)
     facility_id: Mapped[int] = mapped_column(ForeignKey("facilities.id"))
@@ -34,32 +35,31 @@ class Equipment(Base):
     equipment_type: Mapped[str] = mapped_column(String(100))
     latitude: Mapped[float]
     longitude: Mapped[float]
-    hazard: Mapped[float]  # 0..1, expert hazard rating of the unit
-    criticality: Mapped[float]  # 0..1, criticality for production
-    typical_repair_cost: Mapped[float]
-    kg_h_per_ppm: Mapped[float]  # calibration: kg/h per 1 ppm above baseline
-    baseline_ppm: Mapped[float] = mapped_column(Float, default=0)
-    sigma_ppm: Mapped[float] = mapped_column(Float, default=1)
+    hazard: Mapped[float]  # 0..1, assumed hazard class
+    criticality: Mapped[float]  # 0..1, assumed importance for production
+    typical_repair_cost: Mapped[float]  # $, assumed
+
+
+class Sensor(Base):
+    __tablename__ = "sensors"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    facility_id: Mapped[int] = mapped_column(ForeignKey("facilities.id"))
+    name: Mapped[str] = mapped_column(String(20), unique=True)
+    latitude: Mapped[float]
+    longitude: Mapped[float]
+    height: Mapped[float]  # m above ground
 
 
 class SensorReading(Base):
     __tablename__ = "sensor_readings"
-    __table_args__ = (
-        UniqueConstraint("equipment_id", "recorded_at"),
-        Index("ix_reading_time", "recorded_at"),
-    )
+    __table_args__ = (UniqueConstraint("sensor_id", "recorded_at"), Index("ix_reading_time", "recorded_at"))
     id: Mapped[int] = mapped_column(primary_key=True)
-    equipment_id: Mapped[int] = mapped_column(ForeignKey("equipment.id"))
+    sensor_id: Mapped[int] = mapped_column(ForeignKey("sensors.id"))
     recorded_at: Mapped[datetime]
-    methane_concentration: Mapped[float]
-    pressure: Mapped[float]
-    temperature: Mapped[float]
-    gas_flow: Mapped[float]
-    source: Mapped[str] = mapped_column(String(20), default="synthetic")  # synthetic | csv
-    true_rate: Mapped[float | None]  # simulator ground truth, kg/h; empty for CSV
-    rule_flag: Mapped[bool] = mapped_column(Boolean, default=False)
-    if_flag: Mapped[bool] = mapped_column(Boolean, default=False)
-    is_anomaly: Mapped[bool] = mapped_column(Boolean, default=False)
+    methane: Mapped[float]  # ppm
+    wind_speed: Mapped[float | None]  # m/s, only some sensors measure wind
+    wind_direction: Mapped[float | None]  # degrees the wind blows from
+    source: Mapped[str] = mapped_column(String(20), default="recorded")  # recorded | csv
 
 
 class LeakEvent(Base):
@@ -71,17 +71,17 @@ class LeakEvent(Base):
     status: Mapped[str] = mapped_column(String(30), default="Detected")
     detected_at: Mapped[datetime]
     ended_at: Mapped[datetime]
-    active: Mapped[bool]
+    active: Mapped[bool] = mapped_column(Boolean)
     reason: Mapped[str] = mapped_column(Text)
     confidence_level: Mapped[float]
-    mean_ppm: Mapped[float]
-    peak_ppm: Mapped[float]
+    peak_ppm: Mapped[float]  # above background
     estimated_emission_rate: Mapped[float]  # kg/h
     duration_h: Mapped[float]
     repeat_of_id: Mapped[int | None] = mapped_column(ForeignKey("leak_events.id"))
     financial_loss: Mapped[float] = mapped_column(Float, default=0)
     loss_min: Mapped[float] = mapped_column(Float, default=0)
     loss_max: Mapped[float] = mapped_column(Float, default=0)
+    loss_forecast: Mapped[float] = mapped_column(Float, default=0)  # if left unrepaired over the forecast horizon
     priority_score: Mapped[float] = mapped_column(Float, default=0)
     priority: Mapped[str] = mapped_column(String(10), default="Low")
 
@@ -118,8 +118,8 @@ class VerificationRecord(Base):
     __tablename__ = "verification_records"
     id: Mapped[int] = mapped_column(primary_key=True)
     leak_event_id: Mapped[int] = mapped_column(ForeignKey("leak_events.id"), unique=True)
-    measurement_before: Mapped[float]
-    measurement_after: Mapped[float]
+    measurement_before: Mapped[float]  # kg/h
+    measurement_after: Mapped[float]  # kg/h
     readings_after: Mapped[int] = mapped_column(Integer)
     estimated_saved_gas: Mapped[float]  # m³ over the forecast horizon
     estimated_financial_savings: Mapped[float]

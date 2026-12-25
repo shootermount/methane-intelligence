@@ -1,0 +1,6 @@
+code,lon,lat,height,name
+TK-1,-105.13986,40.59579,4.5,Tank
+SE-1,-105.13942,40.59592,2.0,Separator.East
+WE-1,-105.13941,40.59565,2.0,Wellhead.East
+WW-1,-105.140313,40.59594,2.0,Wellhead.West
+SW-1,-105.140294,40.59563,2.0,Separator.West

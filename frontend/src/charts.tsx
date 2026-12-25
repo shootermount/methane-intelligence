@@ -1,71 +1,86 @@
 import { Bar, BarChart, CartesianGrid, Line, LineChart, ReferenceArea, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
-import { day, dt, num } from './api'
+import { day, dt, money, num } from './api'
 
-export const GAS = '#e8702a', COOL = '#2a9db0'
-const axis = { stroke: '#a3bcc1', fontSize: 12, tickLine: false, axisLine: { stroke: '#28474f' } }
+export const GAS = '#c2540a', COOL = '#0a5560'
+const LIMIT = 0.5
+const axis = { stroke: '#40555b', fontSize: 14, tickLine: false, axisLine: { stroke: '#cbd7d8' } }
 const tip = {
-  contentStyle: { background: '#1b3841', border: '1px solid #28474f', borderRadius: 10, color: '#f0f6f5', fontSize: 13 },
-  labelStyle: { color: '#a3bcc1' }, itemStyle: { color: '#f0f6f5' }, isAnimationActive: false,
+  contentStyle: { background: '#fff', border: '1px solid #6d8388', borderRadius: 10, color: '#10262b', fontSize: 15 },
+  labelStyle: { color: '#40555b' }, itemStyle: { color: '#10262b' }, isAnimationActive: false,
 }
-const grid = <CartesianGrid stroke="#1e3d46" vertical={false} />
+const grid = <CartesianGrid stroke="#e7eeee" vertical={false} />
 
-export function DailyChart({ data, field, unit, name }: { data: { date: string; kg: number; loss: number }[]; field: 'kg' | 'loss'; unit: string; name: string }) {
-  const f = (v: number) => (unit === '$' ? `$${num(v)}` : `${num(v)} ${unit}`)
+export function DailyChart({ data, field, name }: { data: { date: string; kg: number; loss: number }[]; field: 'kg' | 'loss'; name: string }) {
+  const f = (v: number) => (field === 'loss' ? money(v) : `${num(v, 1)} kg`)
+  const top = data.reduce((a, b) => (b[field] > a[field] ? b : a), data[0])
   return (
-    <div className="h-64" role="img" aria-label={`${name} per day`}>
-      <ResponsiveContainer>
-        <BarChart data={data} margin={{ left: 0, right: 4, top: 8 }} barCategoryGap={2}>
-          {grid}
-          <XAxis dataKey="date" tickFormatter={day} minTickGap={24} {...axis} />
-          <YAxis width={76} tickFormatter={f} {...axis} axisLine={false} />
-          <Tooltip {...tip} cursor={{ fill: '#ffffff0d' }} labelFormatter={v => day(String(v))} formatter={v => [f(Number(v)), name]} />
-          <Bar dataKey={field} fill={GAS} radius={[4, 4, 0, 0]} maxBarSize={24} isAnimationActive={false} />
-        </BarChart>
-      </ResponsiveContainer>
-    </div>
+    <>
+      <div className="h-64" role="img" aria-label={`${name} per day. Highest on ${day(top.date)}: ${f(top[field])}.`}>
+        <ResponsiveContainer>
+          <BarChart data={data} margin={{ left: 0, right: 4, top: 8 }} barCategoryGap={8}>
+            {grid}
+            <XAxis dataKey="date" tickFormatter={day} minTickGap={16} {...axis} />
+            <YAxis width={66} tickFormatter={v => (field === 'loss' ? `$${num(v)}` : `${num(v)} kg`)} {...axis} axisLine={false} />
+            <Tooltip {...tip} cursor={{ fill: '#10262b0d' }} labelFormatter={v => day(String(v))} formatter={v => [f(Number(v)), name]} />
+            <Bar dataKey={field} fill={GAS} radius={[4, 4, 0, 0]} maxBarSize={56} isAnimationActive={false} />
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      <details className="mt-3">
+        <summary className="link inline-block py-2">Show the numbers</summary>
+        <ul className="mt-1 max-w-sm">{data.map(d => <li key={d.date} className="flex justify-between border-b border-line py-1.5 tabular-nums"><span>{day(d.date)}</span><span>{f(d[field])}</span></li>)}</ul>
+      </details>
+    </>
   )
 }
 
 export function HBars({ data, name, color = GAS, format }: { data: { label: string; value: number }[]; name: string; color?: string; format: (v: number) => string }) {
   const max = Math.max(...data.map(d => d.value), 1e-9)
   return (
-    <ul className="space-y-3" aria-label={name}>
+    <ul className="space-y-3.5" aria-label={name}>
       {data.map(d => (
-        <li key={d.label} title={`${d.label}: ${format(d.value)}`}>
-          <div className="mb-1 flex justify-between gap-3 text-sm"><span>{d.label}</span><span className="whitespace-nowrap tabular-nums">{format(d.value)}</span></div>
-          <div className="h-2.5 rounded-r bg-raised"><div className="h-full rounded-r" style={{ width: `${(d.value / max) * 100}%`, background: color }} /></div>
+        <li key={d.label}>
+          <div className="mb-1 flex justify-between gap-3"><span>{d.label}</span><span className="font-medium whitespace-nowrap tabular-nums">{format(d.value)}</span></div>
+          <div className="h-3 rounded bg-raised" aria-hidden="true"><div className="h-full rounded" style={{ width: `${(d.value / max) * 100}%`, background: color }} /></div>
         </li>
       ))}
     </ul>
   )
 }
 
-export function PpmChart({ data, baseline, repairedAt }: { data: { t: string; ppm: number; anomaly: boolean }[]; baseline: number; repairedAt: string | null }) {
+export function PpmChart({ data, repairedAt }: { data: { t: string; ppm: number; anomaly: boolean; other: boolean }[]; repairedAt: string | null }) {
   const ms = (s: string) => Date.parse(`${s.slice(0, 19)}Z`)
-  const rows = data.map(d => ({ ...d, x: ms(d.t) }))
+  const rows = data.map((d, i) => {
+    const joins = d.other || data[i - 1]?.other || data[i + 1]?.other // keep the two lines connected
+    return { ...d, x: ms(d.t), own: d.other ? null : d.ppm, rest: joins ? d.ppm : null }
+  })
   if (!rows.length) return <p className="text-muted">No readings.</p>
-  const end = rows[rows.length - 1].x, fix = repairedAt ? ms(repairedAt) : null
-  const DAY = 86400000, step = Math.max(1, Math.round((end - rows[0].x) / DAY / 7)) * DAY
+  const start = rows[0].x, end = rows[rows.length - 1].x, fix = repairedAt ? ms(repairedAt) : null
+  const HOUR = 3600000, span = (end - start) / HOUR, step = (span < 14 ? 3 : span < 30 ? 6 : 12) * HOUR
   const ticks: number[] = []
-  for (let t = Math.ceil(rows[0].x / DAY) * DAY; t <= end; t += step) ticks.push(t)
-  const label = (v: number) => dt(new Date(v).toISOString())
+  for (let t = Math.ceil(start / step) * step; t <= end; t += step) ticks.push(t)
+  const iso = (v: number) => new Date(v).toISOString()
+  const tick = (v: number) => (iso(v).slice(11, 13) === '00' ? day(iso(v)) : iso(v).slice(11, 16))
+  const other = rows.some(r => r.other)
+  const top = rows.filter(r => !r.other || !other).reduce((a, b) => (b.ppm > a.ppm ? b : a))
   return (
     <>
-      <div className="h-72" role="img" aria-label="Methane concentration over time">
+      <div className="h-72" role="img" aria-label={`Methane above background. Peak ${num(top.ppm, 1)} ppm on ${dt(top.t)} UTC. Alert limit ${LIMIT} ppm.`}>
         <ResponsiveContainer>
-          <LineChart data={rows} margin={{ left: 0, right: 8, top: 22 }}>
+          <LineChart data={rows} margin={{ left: 0, right: 12, top: 24 }}>
             {grid}
-            <XAxis dataKey="x" type="number" domain={['dataMin', 'dataMax']} ticks={ticks} tickFormatter={v => day(new Date(v).toISOString())} minTickGap={16} {...axis} />
-            <YAxis width={48} {...axis} axisLine={false} />
-            <Tooltip {...tip} labelFormatter={v => `${label(Number(v))} UTC`} formatter={(v, _n, p) => [`${num(Number(v), 1)} ppm${p.payload.anomaly ? ', anomaly' : ''}`, 'Methane']} />
-            {fix && end > fix && <ReferenceArea x1={fix} x2={end} fill="#4fcf8e" fillOpacity={0.08} />}
-            <ReferenceLine y={baseline} stroke="#a3bcc1" strokeDasharray="4 4" />
-            {fix && <ReferenceLine x={fix} stroke="#f0f6f5" label={{ value: 'Repair', fill: '#f0f6f5', fontSize: 12, position: 'top' }} />}
-            <Line dataKey="ppm" stroke={GAS} strokeWidth={2} dot={false} activeDot={{ r: 4 }} isAnimationActive={false} />
+            <XAxis dataKey="x" type="number" domain={['dataMin', 'dataMax']} ticks={ticks} tickFormatter={tick} minTickGap={14} {...axis} />
+            <YAxis width={44} {...axis} axisLine={false} />
+            <Tooltip {...tip} labelFormatter={v => `${dt(iso(Number(v)))} UTC`} formatter={(v, n, p) => (n === 'rest') !== p.payload.other ? [null, null] : [`${num(Number(v), 2)} ppm`, p.payload.other ? 'Another unit' : 'Methane']} />
+            {fix && end > fix && <ReferenceArea x1={fix} x2={end} fill="#0d6338" fillOpacity={0.08} />}
+            <ReferenceLine y={LIMIT} stroke="#40555b" strokeDasharray="5 4" />
+            {fix && <ReferenceLine x={fix} stroke="#0d6338" strokeWidth={2} label={{ value: 'Repair', fill: '#0d6338', fontSize: 14, fontWeight: 600, position: 'top' }} />}
+            <Line dataKey="rest" stroke="#8a9a9e" strokeWidth={1.5} dot={false} activeDot={false} isAnimationActive={false} />
+            <Line dataKey="own" stroke={GAS} strokeWidth={2} dot={false} activeDot={{ r: 5 }} isAnimationActive={false} />
           </LineChart>
         </ResponsiveContainer>
       </div>
-      <p className="mt-2 text-sm text-muted">Orange line: methane concentration, ppm. Dashed line: unit baseline, {num(baseline, 1)} ppm.</p>
+      <p className="mt-2 text-muted">Orange line: methane above the normal background, in parts per million (ppm), at the sensor that reads highest. {other && 'Grey line: gas from other units, which has its own alerts. '}Dashed line: alert limit, {LIMIT} ppm.{fix && ' Green area: after the repair.'}</p>
     </>
   )
 }

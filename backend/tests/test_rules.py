@@ -1,8 +1,11 @@
 """Loss formula, priority, Verified conditions, detector."""
-import numpy as np
+import json
+
+import pandas as pd
 import pytest
 
-from app.detection import robust_baseline
+from app import dataset, detection, evaluate as ev
+from app.db import ROOT
 from app.finance import estimate_loss, gas_volume_m3
 from app.priority import WEIGHTS, PriorityInput, level, score
 from app.verification import evaluate
@@ -10,21 +13,21 @@ from app.verification import evaluate
 
 def test_loss_reference_example():
     # 10 kg/h × 24 h = 240 kg; 240 / (0.717 × 0.9) = 371.92 m³; × 0.5 = 185.96
-    r = estimate_loss(10, 24, 0.9, 0.5, 0.3)
+    r = estimate_loss(10, 24, 0.9, 0.5, 3)
     assert r.mass_kg == 240
     assert r.volume_m3 == pytest.approx(371.920, abs=0.001)
     assert r.base == pytest.approx(185.960, abs=0.001)
-    assert r.minimum == pytest.approx(130.172, abs=0.001)
-    assert r.maximum == pytest.approx(241.748, abs=0.001)
+    assert r.minimum == pytest.approx(61.987, abs=0.001)
+    assert r.maximum == pytest.approx(557.880, abs=0.001)
 
 
 def test_loss_zero_and_invalid():
-    assert estimate_loss(0, 24, 0.9, 0.5, 0.3).base == 0
+    assert estimate_loss(0, 24, 0.9, 0.5, 3).base == 0
     for args in [(10, 24, 0), (10, 24, 1.1), (-1, 24, 0.9), (1, -1, 0.9)]:
         with pytest.raises(ValueError):
             gas_volume_m3(*args)
     with pytest.raises(ValueError):
-        estimate_loss(1, 1, 0.9, 1, 1)
+        estimate_loss(1, 1, 0.9, 1, 0.9)
 
 
 def test_priority_bounds_and_weights():
@@ -36,8 +39,8 @@ def test_priority_bounds_and_weights():
 
 
 def test_priority_hand_calculated():
-    # 50/100→10; 2500/5000→10; (0.5·0.8+0.5·0.5)·20→13; 36/72→5; 0.6→6; 1/2→5; 1−5000/20000→7.5
-    total, lvl, _ = score(PriorityInput(50, 2500, 0.8, 250, 36, 0.6, 1, 5000))
+    # 2.5/5→10; 500/1000→10; (0.5·0.8+0.5·0.5)·20→13; 4/8→5; 0.6→6; 1/2→5; 1−1250/5000→7.5
+    total, lvl, _ = score(PriorityInput(2.5, 500, 0.8, 5, 4, 0.6, 1, 1250))
     assert total == pytest.approx(56.5)
     assert lvl == "High"
 
@@ -62,9 +65,20 @@ def test_verified_conditions(args, expected):
     assert evaluate(*args)[0] is expected
 
 
-def test_baseline_ignores_leak():
-    rng = np.random.default_rng(1)
-    x = rng.normal(10, 0.5, 1000)
-    x[700:] += 100
-    base, _ = robust_baseline(x)
-    assert base == pytest.approx(10, abs=0.2)
+def test_recorded_week_matches_published_metrics():
+    result = ev.evaluate()
+    assert result["events"]["recall"] == 1 and result["events"]["fp"] <= 2
+    saved = json.loads((ROOT / "assets" / "week_metrics.json").read_text(encoding="utf-8"))
+    assert result["events"] == saved["events"] and result["right_unit"] == saved["right_unit"]
+
+
+def test_repair_splits_event():
+    index = pd.date_range("2022-01-01", periods=40, freq="5min")
+    t = pd.DataFrame({"is_anomaly": True}, index=index)
+    assert len(detection.segments(t)) == 1
+    first, second = detection.segments(t, [index[19]])
+    assert first.end == index[19] and second.start == index[20]
+
+
+def test_ground_truth_is_not_an_input():
+    assert list(dataset.recording().columns) == ["time", "sensor", "methane", "wind_speed", "wind_direction"]
