@@ -170,3 +170,8 @@ Free services sleep when idle and take a while to wake up, so open the link a fe
 3. Several leaks at once and better leak rate estimates.
 4. Planned gas releases taken into account to reduce false alarms.
 5. Real authentication, multiple sites, attachments and manual entry.
+
+## Authors
+
+- [shootermount](https://github.com/shootermount)
+- [loveyourz-s](https://github.com/loveyourz-s)
