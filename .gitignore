@@ -9,3 +9,4 @@ backend/data/
 # Local working files
 TZ.txt
 /project
+e2e/shots/

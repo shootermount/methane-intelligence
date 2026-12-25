@@ -1,0 +1,12 @@
+{
+  "name": "methane-intelligence-e2e",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node scenario.mjs"
+  },
+  "devDependencies": {
+    "axe-core": "^4.14.1",
+    "playwright-core": "^1.66.1"
+  }
+}

@@ -6,6 +6,8 @@ A working demo that finds methane leaks in sensor data, estimates what they cost
 
 > **The sensor readings are real.** They were recorded in May 2022 at METEC, a test site in Colorado where gas is released on purpose and measured, so the right answers are known. Repairs, costs and money amounts are demo assumptions. The project has no customers or deployments yet.
 
+**More detail:** [features](project-overview/1-features.md) · [tech stack](project-overview/2-tech-stack.md) · [data](project-overview/3-data.md) · [metrics](project-overview/4-metrics.md) · [tests](project-overview/5-tests.md)
+
 ## The problem
 
 Leak data is scattered across sensors, inspection rounds and repair logs. It is hard to see quickly which leak costs the most, what to fix first, and whether a repair helped.
@@ -115,6 +117,8 @@ scikit-learn is pinned to 1.7.2 because Windows Smart App Control blocked a libr
 cd backend
 ..\.venv\Scripts\python -m pytest -q
 ```
+
+The browser test is described in [5-tests.md](project-overview/5-tests.md).
 
 ### Environment variables
 
